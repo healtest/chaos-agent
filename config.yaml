@@ -1,0 +1,10 @@
+agent_name: "active-node-1"
+targets:
+  - "8.8.8.8"
+  - "8.8.4.4"
+  - "9.9.9.9"
+bgp_asn: 65001
+bgp_peer: "10.10.10.12"
+probe_type: "icmp"
+probe_port: 0
+anonymize_local_ip: false
