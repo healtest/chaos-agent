@@ -1,0 +1,7 @@
+.git
+.gitignore
+*.md
+*.log
+*.db
+*.tmp
+.env*
