@@ -1,0 +1,173 @@
+// Package protocol defines the canonical WebSocket/JSON wire contract shared
+// between HealTest chaos-agent and the HealTest C2 control plane.
+package protocol
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// CurrentProtocolVersion is the wire protocol version advertised in AgentHello.
+const CurrentProtocolVersion = "1.0"
+
+// Canonical WebSocket frame type discriminators.
+const (
+	FrameRegistration  = "registration"
+	FrameMeshUpdate    = "mesh_update"
+	FrameMeshTelemetry = "mesh_telemetry"
+	FrameRollbackAck   = "rollback_ack"
+)
+
+// AgentHello is sent over WebSocket when the agent first connects to the C2 server.
+type AgentHello struct {
+	Type            string   `json:"type"`
+	ProtocolVersion string   `json:"protocol_version,omitempty"`
+	AgentID         string   `json:"agent_id"`
+	AgentName       string   `json:"agent_name"`
+	Targets         []string `json:"targets"`
+	IP              string   `json:"ip,omitempty"`
+	Port            int      `json:"port,omitempty"`
+	Region          string   `json:"region,omitempty"`
+	Capabilities    []string `json:"capabilities,omitempty"`
+}
+
+// RegistrationMessage is a transition alias for AgentHello.
+type RegistrationMessage = AgentHello
+
+// FaultCommand represents an incoming fault-injection or recovery instruction from the C2 server.
+type FaultCommand struct {
+	CommandID    string `json:"command_id,omitempty"`
+	Target       string `json:"target"`
+	Action       string `json:"action"`
+	TargetIP     string `json:"target_ip,omitempty"`
+	ASN          int    `json:"asn,omitempty"`
+	Count        int    `json:"count,omitempty"`
+	Interval     int    `json:"interval,omitempty"`
+	RateKbps     int    `json:"rate_kbps,omitempty"`     // For bandwidth throttling
+	DuplicatePct int    `json:"duplicate_pct,omitempty"` // For packet duplication
+	DNSMode      string `json:"dns_mode,omitempty"`      // "drop", "delay", "corrupt"
+	DNSDelayMs   int    `json:"dns_delay_ms,omitempty"`  // Delay in ms
+	ProbeType    string `json:"probe_type,omitempty"`
+	ProbePort    int    `json:"probe_port,omitempty"`
+	DurationSec  int    `json:"duration_sec,omitempty"`
+}
+
+// ChaosCommand is a transition alias for FaultCommand.
+type ChaosCommand = FaultCommand
+
+// TelemetryFrame represents periodic probe telemetry dispatched from the agent to the C2 server.
+// Field tags preserve exact backward compatibility with existing C2 telemetry ingestion.
+type TelemetryFrame struct {
+	AgentID       string  `json:"AgentID"`
+	TargetIP      string  `json:"TargetIP"`
+	Status        string  `json:"Status"`
+	Latency       string  `json:"Latency"`
+	ActivePeers   int     `json:"ActivePeers"`
+	ActiveNextHop string  `json:"ActiveNextHop,omitempty"`
+	ActivePath    string  `json:"ActivePath,omitempty"`
+	ConvergenceMs int     `json:"convergence_ms,omitempty"`
+	FlapCount     int     `json:"flap_count,omitempty"`
+	ProbeType     string  `json:"probe_type,omitempty"`
+	ProbePort     int     `json:"probe_port,omitempty"`
+	HTTPStatus    int     `json:"http_status,omitempty"`
+	DNSMs         float64 `json:"dns_ms,omitempty"`
+	TCPMs         float64 `json:"tcp_ms,omitempty"`
+	TLSMs         float64 `json:"tls_ms,omitempty"`
+	PathHopsJSON  string  `json:"path_hops_json,omitempty"`
+}
+
+// ProbeResult captures multi-protocol synthetic probe timings and status.
+type ProbeResult struct {
+	ProbeType  string  `json:"probe_type"`
+	ProbePort  int     `json:"probe_port,omitempty"`
+	Status     string  `json:"status"` // UP | DEGRADED | DROP
+	LatencyMs  float64 `json:"latency_ms"`
+	LatencyStr string  `json:"latency_str"`
+	HTTPStatus int     `json:"http_status,omitempty"`
+	DNSMs      float64 `json:"dns_ms,omitempty"`
+	TCPMs      float64 `json:"tcp_ms,omitempty"`
+	TLSMs      float64 `json:"tls_ms,omitempty"`
+	Error      string  `json:"error,omitempty"`
+}
+
+// PathHop represents one network hop returned by traceroute/MTR.
+type PathHop struct {
+	HopIndex int     `json:"hop_index"`
+	IP       string  `json:"ip"`
+	RTTMs    float64 `json:"rtt_ms"`
+	LossPct  float64 `json:"loss_pct"`
+}
+
+// RollbackAck reports the outcome of an operator-triggered or autonomous fault rollback.
+type RollbackAck struct {
+	Type           string    `json:"type"` // FrameRollbackAck ("rollback_ack")
+	AgentID        string    `json:"agent_id"`
+	CommandID      string    `json:"command_id,omitempty"`
+	Reason         string    `json:"reason"`
+	ClearedActions []string  `json:"cleared_actions,omitempty"`
+	Success        bool      `json:"success"`
+	Error          string    `json:"error,omitempty"`
+	Timestamp      time.Time `json:"timestamp"`
+}
+
+// MeshPeer represents a discovered remote agent in the mesh.
+type MeshPeer struct {
+	AgentID string `json:"agent_id"`
+	IP      string `json:"ip"`
+	Port    int    `json:"port,omitempty"`
+	Region  string `json:"region,omitempty"`
+}
+
+// MeshUpdateMessage carries the active peer directory pushed from the C2 server.
+type MeshUpdateMessage struct {
+	Type  string     `json:"type"` // FrameMeshUpdate ("mesh_update")
+	Peers []MeshPeer `json:"peers"`
+}
+
+// MeshProbeResult holds the pairwise metric from the source agent to a target agent.
+type MeshProbeResult struct {
+	TargetAgent   string  `json:"target_agent"`
+	LatencyMs     float64 `json:"latency_ms"`
+	PacketLossPct float64 `json:"packet_loss_pct"`
+	JitterMs      float64 `json:"jitter_ms,omitempty"`
+}
+
+// MeshTelemetryMessage is the telemetry message sent to C2 containing all pairwise probes.
+type MeshTelemetryMessage struct {
+	Type        string            `json:"type"` // FrameMeshTelemetry ("mesh_telemetry")
+	SourceAgent string            `json:"source_agent"`
+	Timestamp   time.Time         `json:"timestamp"`
+	MeshProbes  []MeshProbeResult `json:"mesh_probes"`
+}
+
+// ValidateProtocolVersion accepts empty strings (legacy v0 agents) and compatible
+// major-version 1.x protocol versions, rejecting malformed or incompatible versions.
+func ValidateProtocolVersion(version string) error {
+	if version == "" {
+		return nil
+	}
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return fmt.Errorf("invalid protocol version %q: expected major.minor", version)
+	}
+	for _, part := range parts {
+		if part == "" {
+			return fmt.Errorf("invalid protocol version %q: empty version segment", version)
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return fmt.Errorf("invalid protocol version %q: non-numeric segment %q", version, part)
+			}
+		}
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return fmt.Errorf("invalid protocol version %q: %w", version, err)
+	}
+	if major != 1 {
+		return fmt.Errorf("unsupported protocol version %q: expected major version 1 (current %s)", version, CurrentProtocolVersion)
+	}
+	return nil
+}
