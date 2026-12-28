@@ -71,6 +71,155 @@ func RunProbe(ctx context.Context, probeType, target string, port int) protocol.
 	}
 }
 
+const (
+	maxDNSAnswers         = 16
+	latencyDegradedMargin = 1.25
+)
+
+// EvaluateAssertion compares a ProbeResult against an AssertionSpec using deterministic rules:
+//   - DROP status always returns FAIL (Passed=false).
+//   - ExpectedHTTPStatus (when > 0) must equal ProbeResult.HTTPStatus or FAIL.
+//   - ExpectedDNSAnswer (when non-empty) must satisfy "non_empty", a matching CIDR prefix, or an exact IP/record match or FAIL.
+//   - MaxLatencyMs (when > 0) passes when LatencyMs <= MaxLatencyMs; non-critical breaches within 1.25x return DEGRADED (Passed=false),
+//     while critical breaches or latencies above 1.25x return FAIL (Passed=false). Hard failures always override DEGRADED.
+func EvaluateAssertion(res protocol.ProbeResult, spec protocol.AssertionSpec) protocol.AssertionResult {
+	out := protocol.AssertionResult{
+		AssertionID:        spec.ID,
+		Name:               spec.Name,
+		ObservedLatencyMs:  res.LatencyMs,
+		ObservedHTTPStatus: res.HTTPStatus,
+		EvaluatedAt:        time.Now().UTC(),
+	}
+	if len(res.DNSAnswers) > 0 {
+		out.ObservedDNSAnswers = append([]string(nil), res.DNSAnswers...)
+	}
+
+	if res.Status == "DROP" {
+		out.Passed = false
+		out.Status = "FAIL"
+		switch {
+		case spec.ExpectedHTTPStatus > 0 && res.HTTPStatus > 0 && res.HTTPStatus != spec.ExpectedHTTPStatus:
+			out.FailureReason = fmt.Sprintf("probe dropped: HTTP status %d != expected %d", res.HTTPStatus, spec.ExpectedHTTPStatus)
+		case strings.TrimSpace(res.Error) != "":
+			out.FailureReason = fmt.Sprintf("probe dropped: %s", strings.TrimSpace(res.Error))
+		default:
+			out.FailureReason = "probe dropped: target unreachable"
+		}
+		return out
+	}
+
+	var hardFailures []string
+	var warnings []string
+
+	if spec.ExpectedHTTPStatus > 0 && res.HTTPStatus != spec.ExpectedHTTPStatus {
+		hardFailures = append(hardFailures, fmt.Sprintf("HTTP status %d != expected %d", res.HTTPStatus, spec.ExpectedHTTPStatus))
+	}
+
+	if expectedDNS := strings.TrimSpace(spec.ExpectedDNSAnswer); expectedDNS != "" {
+		if !matchDNSAnswer(res.DNSAnswers, expectedDNS) {
+			if strings.EqualFold(expectedDNS, "non_empty") {
+				hardFailures = append(hardFailures, "DNS lookup returned no answers")
+			} else {
+				hardFailures = append(hardFailures, fmt.Sprintf("DNS answers %v did not match expected %q", res.DNSAnswers, expectedDNS))
+			}
+		}
+	}
+
+	if spec.MaxLatencyMs > 0 && res.LatencyMs > spec.MaxLatencyMs {
+		if !spec.Critical && res.LatencyMs <= spec.MaxLatencyMs*latencyDegradedMargin {
+			warnings = append(warnings, fmt.Sprintf("latency %.1fms exceeded max %.1fms (within 1.25x warning margin)", res.LatencyMs, spec.MaxLatencyMs))
+		} else {
+			hardFailures = append(hardFailures, fmt.Sprintf("latency %.1fms exceeded max %.1fms", res.LatencyMs, spec.MaxLatencyMs))
+		}
+	}
+
+	if len(hardFailures) > 0 {
+		out.Passed = false
+		out.Status = "FAIL"
+		out.FailureReason = strings.Join(hardFailures, "; ")
+		return out
+	}
+	if len(warnings) > 0 {
+		out.Passed = false
+		out.Status = "DEGRADED"
+		out.FailureReason = strings.Join(warnings, "; ")
+		return out
+	}
+
+	out.Passed = true
+	out.Status = "PASS"
+	return out
+}
+
+// RunAssertionsConcurrently probes and evaluates each AssertionSpec in parallel,
+// preserving the input specification order in the returned slice.
+func RunAssertionsConcurrently(ctx context.Context, specs []protocol.AssertionSpec) []protocol.AssertionResult {
+	if len(specs) == 0 {
+		return nil
+	}
+	results := make([]protocol.AssertionResult, len(specs))
+	var wg sync.WaitGroup
+	for i, spec := range specs {
+		wg.Add(1)
+		go func(idx int, s protocol.AssertionSpec) {
+			defer wg.Done()
+			probeRes := RunProbe(ctx, s.ProbeType, s.Target, s.ProbePort)
+			results[idx] = EvaluateAssertion(probeRes, s)
+		}(i, spec)
+	}
+	wg.Wait()
+	return results
+}
+
+func capDNSAnswers(addrs []string) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	n := len(addrs)
+	if n > maxDNSAnswers {
+		n = maxDNSAnswers
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		if clean := strings.TrimSpace(addrs[i]); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func matchDNSAnswer(answers []string, expected string) bool {
+	if strings.EqualFold(expected, "non_empty") {
+		return len(answers) > 0
+	}
+	if len(answers) == 0 {
+		return false
+	}
+	if strings.Contains(expected, "/") {
+		if _, cidr, err := net.ParseCIDR(expected); err == nil {
+			for _, ans := range answers {
+				if ip := net.ParseIP(strings.TrimSpace(ans)); ip != nil && cidr.Contains(ip) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	expectedIP := net.ParseIP(expected)
+	for _, ans := range answers {
+		clean := strings.TrimSpace(ans)
+		if clean == expected {
+			return true
+		}
+		if expectedIP != nil {
+			if ansIP := net.ParseIP(clean); ansIP != nil && expectedIP.Equal(ansIP) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // RunProbesConcurrently executes independent probes for each distinct target in parallel.
 func RunProbesConcurrently(ctx context.Context, probeType string, targets []string, port int) map[string]protocol.ProbeResult {
 	results := make(map[string]protocol.ProbeResult, len(targets))
@@ -271,7 +420,7 @@ func runDNSProbe(ctx context.Context, target string, port int) protocol.ProbeRes
 			},
 		}
 		start := time.Now()
-		_, err := r.LookupHost(ctx, "example.com")
+		addrs, err := r.LookupHost(ctx, "example.com")
 		elapsed := float64(time.Since(start).Microseconds()) / 1000.0
 		if err != nil {
 			return protocol.ProbeResult{ProbeType: "dns", ProbePort: defaultDNSPort(port), Status: "DROP", LatencyStr: "N/A", Error: err.Error()}
@@ -283,12 +432,13 @@ func runDNSProbe(ctx context.Context, target string, port int) protocol.ProbeRes
 			LatencyMs:  round1(elapsed),
 			DNSMs:      round1(elapsed),
 			LatencyStr: fmt.Sprintf("%.1fms", elapsed),
+			DNSAnswers: capDNSAnswers(addrs),
 		}
 	}
 
 	r := &net.Resolver{PreferGo: true}
 	start := time.Now()
-	_, err := r.LookupHost(ctx, host)
+	addrs, err := r.LookupHost(ctx, host)
 	elapsed := float64(time.Since(start).Microseconds()) / 1000.0
 	if err != nil {
 		return protocol.ProbeResult{ProbeType: "dns", ProbePort: defaultDNSPort(port), Status: "DROP", LatencyStr: "N/A", Error: err.Error()}
@@ -300,6 +450,7 @@ func runDNSProbe(ctx context.Context, target string, port int) protocol.ProbeRes
 		LatencyMs:  round1(elapsed),
 		DNSMs:      round1(elapsed),
 		LatencyStr: fmt.Sprintf("%.1fms", elapsed),
+		DNSAnswers: capDNSAnswers(addrs),
 	}
 }
 
