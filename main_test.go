@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net/http"
@@ -310,5 +311,99 @@ func TestWSSessionFlushPendingAcksAndGracefulClose(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for graceful WebSocket close frame")
+	}
+}
+
+func TestSteadyStateAssertions_StreamAndClearLifecycle(t *testing.T) {
+	t.Cleanup(clearActiveAssertions)
+
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer probeSrv.Close()
+
+	receivedFrames := make(chan protocol.AssertionFrame, 4)
+	upgrader := websocket.Upgrader{}
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			_, msg, readErr := c.ReadMessage()
+			if readErr != nil {
+				return
+			}
+			var frame protocol.AssertionFrame
+			if json.Unmarshal(msg, &frame) == nil && frame.Type == protocol.FrameAssertionResult {
+				receivedFrames <- frame
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial test ws server: %v", err)
+	}
+	defer conn.Close()
+
+	session := &wsSession{}
+	session.Set(conn)
+
+	ctx := context.Background()
+	executeChaos(ctx, protocol.FaultCommand{
+		Action:      protocol.ActionSetAssertions,
+		ExecutionID: "exec-1",
+		Assertions: []protocol.AssertionSpec{
+			{
+				ID:                 "http-health",
+				Name:               "Demo Health",
+				ProbeType:          "http",
+				Target:             probeSrv.URL,
+				ExpectedHTTPStatus: 200,
+				MaxLatencyMs:       500,
+			},
+		},
+	}, "edge-assert-test", nil)
+
+	if err := runAndSendAssertions(ctx, session, "edge-assert-test"); err != nil {
+		t.Fatalf("runAndSendAssertions failed: %v", err)
+	}
+
+	select {
+	case frame := <-receivedFrames:
+		if frame.Type != protocol.FrameAssertionResult || frame.ExecutionID != "exec-1" || frame.AgentID != "edge-assert-test" {
+			t.Fatalf("unexpected AssertionFrame header: %+v", frame)
+		}
+		if len(frame.Results) != 1 || !frame.Results[0].Passed || frame.Results[0].Status != "PASS" {
+			t.Fatalf("unexpected AssertionFrame results: %+v", frame.Results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AssertionFrame over WebSocket")
+	}
+
+	// Explicit clear_assertions must clear active assertions and suppress further frames.
+	executeChaos(ctx, protocol.FaultCommand{Action: protocol.ActionClearAssertions}, "edge-assert-test", nil)
+	if execID, specs := getActiveAssertions(); execID != "" || len(specs) != 0 {
+		t.Fatalf("expected cleared assertions after clear_assertions, got execID=%q len=%d", execID, len(specs))
+	}
+	if err := runAndSendAssertions(ctx, session, "edge-assert-test"); err != nil {
+		t.Fatalf("runAndSendAssertions after clear returned error: %v", err)
+	}
+
+	// Safety-fuse rollback must also clear active assertions automatically.
+	fuseMgr := safety.NewSafetyFuseManager(safety.Config{AgentID: "edge-assert-test"})
+	fuseMgr.RegisterCleanup("assertions", func() error {
+		clearActiveAssertions()
+		return nil
+	})
+	setActiveAssertions("exec-2", []protocol.AssertionSpec{{ID: "a-2", ProbeType: "http", Target: probeSrv.URL}})
+	fuseMgr.Arm("inject_latency", "cmd-1", 10)
+	fuseMgr.RollbackAll(safety.ReasonFuseExpired)
+	if execID, specs := getActiveAssertions(); execID != "" || len(specs) != 0 {
+		t.Fatalf("expected cleared assertions after safety-fuse rollback, got execID=%q len=%d", execID, len(specs))
 	}
 }

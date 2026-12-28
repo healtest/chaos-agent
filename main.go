@@ -74,6 +74,9 @@ var (
 	lastRecordedNextHop    = ""
 	lastPathHopsJSON       = ""
 	bgpMutex               sync.RWMutex
+	assertionMutex         sync.RWMutex
+	activeExecutionID      = ""
+	activeAssertions       []protocol.AssertionSpec
 	immediateTelemetryChan = make(chan protocol.TelemetryFrame, 20)
 )
 
@@ -189,6 +192,61 @@ func setCurrentProbeConfig(probeType string, probePort int) {
 	log.Printf("Active probe updated to: type=%s port=%d\n", currentProbeType, currentProbePort)
 }
 
+func setActiveAssertions(executionID string, specs []protocol.AssertionSpec) {
+	assertionMutex.Lock()
+	defer assertionMutex.Unlock()
+	if len(specs) == 0 {
+		activeExecutionID = ""
+		activeAssertions = nil
+		return
+	}
+	copied := make([]protocol.AssertionSpec, len(specs))
+	copy(copied, specs)
+	activeExecutionID = strings.TrimSpace(executionID)
+	activeAssertions = copied
+}
+
+func clearActiveAssertions() {
+	assertionMutex.Lock()
+	defer assertionMutex.Unlock()
+	activeExecutionID = ""
+	activeAssertions = nil
+}
+
+func getActiveAssertions() (string, []protocol.AssertionSpec) {
+	assertionMutex.RLock()
+	defer assertionMutex.RUnlock()
+	if len(activeAssertions) == 0 {
+		return "", nil
+	}
+	copied := make([]protocol.AssertionSpec, len(activeAssertions))
+	copy(copied, activeAssertions)
+	return activeExecutionID, copied
+}
+
+func runAndSendAssertions(ctx context.Context, session *wsSession, agentID string) error {
+	execID, specs := getActiveAssertions()
+	if len(specs) == 0 {
+		return nil
+	}
+	assertCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	results := network.RunAssertionsConcurrently(assertCtx, specs)
+	frame := protocol.AssertionFrame{
+		Type:        protocol.FrameAssertionResult,
+		AgentID:     agentID,
+		ExecutionID: execID,
+		Results:     results,
+		Timestamp:   time.Now().UTC(),
+	}
+	payload, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	return session.WriteText(payload)
+}
+
 func sanitizeTarget(target string) string {
 	clean := strings.TrimSpace(target)
 	if ip := net.ParseIP(clean); ip != nil {
@@ -258,6 +316,7 @@ func clearChaos() {
 	clearPacketLoss()
 	clearLatency()
 	clearDNS()
+	clearActiveAssertions()
 	network.RestoreBGPNeighbor(bgpASN, bgpPeer)
 	bgpMutex.Lock()
 	bgpPeerDropped = false
@@ -281,6 +340,14 @@ func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string
 	log.Printf("Executing Chaos: Action=[%s], Target=[%s], TargetIP=[%s]\n", cmd.Action, cmd.Target, cmd.TargetIP)
 
 	switch cmd.Action {
+	case protocol.ActionSetAssertions:
+		setActiveAssertions(cmd.ExecutionID, cmd.Assertions)
+		log.Printf("SUCCESS: Active steady-state assertions updated (execution_id=%s, count=%d)\n", cmd.ExecutionID, len(cmd.Assertions))
+
+	case protocol.ActionClearAssertions:
+		clearActiveAssertions()
+		log.Println("SUCCESS: Active steady-state assertions cleared!")
+
 	case "set_target":
 		if cmd.TargetIP != "" {
 			if fuseMgr != nil && fuseMgr.HasActiveFaults() {
@@ -1208,6 +1275,13 @@ func main() {
 						log.Printf("[%s] Failed to send telemetry for %s: %v", agentID, secTarget, err)
 						connected = false
 						break
+					}
+				}
+
+				if connected {
+					if err := runAndSendAssertions(rootCtx, session, agentID); err != nil {
+						log.Printf("[%s] Failed to send assertion results: %v", agentID, err)
+						connected = false
 					}
 				}
 			}
