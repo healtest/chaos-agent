@@ -14,10 +14,17 @@ const CurrentProtocolVersion = "1.0"
 
 // Canonical WebSocket frame type discriminators.
 const (
-	FrameRegistration  = "registration"
-	FrameMeshUpdate    = "mesh_update"
-	FrameMeshTelemetry = "mesh_telemetry"
-	FrameRollbackAck   = "rollback_ack"
+	FrameRegistration    = "registration"
+	FrameMeshUpdate      = "mesh_update"
+	FrameMeshTelemetry   = "mesh_telemetry"
+	FrameRollbackAck     = "rollback_ack"
+	FrameAssertionResult = "assertion_result"
+)
+
+// Canonical FaultCommand actions for steady-state assertion lifecycle.
+const (
+	ActionSetAssertions   = "set_assertions"
+	ActionClearAssertions = "clear_assertions"
 )
 
 // AgentHello is sent over WebSocket when the agent first connects to the C2 server.
@@ -38,20 +45,22 @@ type RegistrationMessage = AgentHello
 
 // FaultCommand represents an incoming fault-injection or recovery instruction from the C2 server.
 type FaultCommand struct {
-	CommandID    string `json:"command_id,omitempty"`
-	Target       string `json:"target"`
-	Action       string `json:"action"`
-	TargetIP     string `json:"target_ip,omitempty"`
-	ASN          int    `json:"asn,omitempty"`
-	Count        int    `json:"count,omitempty"`
-	Interval     int    `json:"interval,omitempty"`
-	RateKbps     int    `json:"rate_kbps,omitempty"`     // For bandwidth throttling
-	DuplicatePct int    `json:"duplicate_pct,omitempty"` // For packet duplication
-	DNSMode      string `json:"dns_mode,omitempty"`      // "drop", "delay", "corrupt"
-	DNSDelayMs   int    `json:"dns_delay_ms,omitempty"`  // Delay in ms
-	ProbeType    string `json:"probe_type,omitempty"`
-	ProbePort    int    `json:"probe_port,omitempty"`
-	DurationSec  int    `json:"duration_sec,omitempty"`
+	CommandID    string          `json:"command_id,omitempty"`
+	Target       string          `json:"target"`
+	Action       string          `json:"action"`
+	TargetIP     string          `json:"target_ip,omitempty"`
+	ASN          int             `json:"asn,omitempty"`
+	Count        int             `json:"count,omitempty"`
+	Interval     int             `json:"interval,omitempty"`
+	RateKbps     int             `json:"rate_kbps,omitempty"`     // For bandwidth throttling
+	DuplicatePct int             `json:"duplicate_pct,omitempty"` // For packet duplication
+	DNSMode      string          `json:"dns_mode,omitempty"`      // "drop", "delay", "corrupt"
+	DNSDelayMs   int             `json:"dns_delay_ms,omitempty"`  // Delay in ms
+	ProbeType    string          `json:"probe_type,omitempty"`
+	ProbePort    int             `json:"probe_port,omitempty"`
+	DurationSec  int             `json:"duration_sec,omitempty"`
+	ExecutionID  string          `json:"execution_id,omitempty"`
+	Assertions   []AssertionSpec `json:"assertions,omitempty"`
 }
 
 // ChaosCommand is a transition alias for FaultCommand.
@@ -80,16 +89,52 @@ type TelemetryFrame struct {
 
 // ProbeResult captures multi-protocol synthetic probe timings and status.
 type ProbeResult struct {
-	ProbeType  string  `json:"probe_type"`
-	ProbePort  int     `json:"probe_port,omitempty"`
-	Status     string  `json:"status"` // UP | DEGRADED | DROP
-	LatencyMs  float64 `json:"latency_ms"`
-	LatencyStr string  `json:"latency_str"`
-	HTTPStatus int     `json:"http_status,omitempty"`
-	DNSMs      float64 `json:"dns_ms,omitempty"`
-	TCPMs      float64 `json:"tcp_ms,omitempty"`
-	TLSMs      float64 `json:"tls_ms,omitempty"`
-	Error      string  `json:"error,omitempty"`
+	ProbeType  string   `json:"probe_type"`
+	ProbePort  int      `json:"probe_port,omitempty"`
+	Status     string   `json:"status"` // UP | DEGRADED | DROP
+	LatencyMs  float64  `json:"latency_ms"`
+	LatencyStr string   `json:"latency_str"`
+	HTTPStatus int      `json:"http_status,omitempty"`
+	DNSMs      float64  `json:"dns_ms,omitempty"`
+	TCPMs      float64  `json:"tcp_ms,omitempty"`
+	TLSMs      float64  `json:"tls_ms,omitempty"`
+	DNSAnswers []string `json:"dns_answers,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// AssertionSpec defines a steady-state hypothesis threshold evaluated by the agent.
+type AssertionSpec struct {
+	ID                 string  `json:"id"`
+	Name               string  `json:"name,omitempty"`
+	ProbeType          string  `json:"probe_type"` // icmp | tcp | http | dns
+	Target             string  `json:"target"`     // IP, host, or URL
+	ProbePort          int     `json:"probe_port,omitempty"`
+	ExpectedHTTPStatus int     `json:"expected_http_status,omitempty"`
+	MaxLatencyMs       float64 `json:"max_latency_ms,omitempty"`
+	ExpectedDNSAnswer  string  `json:"expected_dns_answer,omitempty"` // IP, CIDR prefix, or "non_empty"
+	Critical           bool    `json:"critical,omitempty"`
+}
+
+// AssertionResult reports the pass/degraded/fail verdict for a single AssertionSpec.
+type AssertionResult struct {
+	AssertionID        string    `json:"assertion_id"`
+	Name               string    `json:"name,omitempty"`
+	Passed             bool      `json:"passed"`
+	Status             string    `json:"status"` // PASS | DEGRADED | FAIL
+	ObservedLatencyMs  float64   `json:"observed_latency_ms,omitempty"`
+	ObservedHTTPStatus int       `json:"observed_http_status,omitempty"`
+	ObservedDNSAnswers []string  `json:"observed_dns_answers,omitempty"`
+	FailureReason      string    `json:"failure_reason,omitempty"`
+	EvaluatedAt        time.Time `json:"evaluated_at"`
+}
+
+// AssertionFrame streams evaluated steady-state assertions from the agent to C2.
+type AssertionFrame struct {
+	Type        string            `json:"type"` // FrameAssertionResult ("assertion_result")
+	AgentID     string            `json:"agent_id"`
+	ExecutionID string            `json:"execution_id,omitempty"`
+	Results     []AssertionResult `json:"results"`
+	Timestamp   time.Time         `json:"timestamp"`
 }
 
 // PathHop represents one network hop returned by traceroute/MTR.

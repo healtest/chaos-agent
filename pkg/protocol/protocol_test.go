@@ -172,6 +172,7 @@ func TestProbeResultAndPathHop_RoundTrip(t *testing.T) {
 		DNSMs:      1.5,
 		TCPMs:      4.1,
 		TLSMs:      6.3,
+		DNSAnswers: []string{"93.184.216.34"},
 	}
 	rawRes, err := json.Marshal(res)
 	if err != nil {
@@ -319,5 +320,107 @@ func TestValidateProtocolVersion(t *testing.T) {
 				t.Errorf("ValidateProtocolVersion(%q) err=%v, wantErr=%v", tc.version, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestAssertionWireContract_RoundTrip(t *testing.T) {
+	setCmd := FaultCommand{
+		CommandID:   "cmd-assert-1",
+		Target:      "edge-eu-1",
+		Action:      ActionSetAssertions,
+		ExecutionID: "exec-42",
+		Assertions: []AssertionSpec{
+			{
+				ID:                 "a-http",
+				Name:               "API health check",
+				ProbeType:          "http",
+				Target:             "https://api.example.com/health",
+				ProbePort:          443,
+				ExpectedHTTPStatus: 200,
+				MaxLatencyMs:       150.0,
+				Critical:           true,
+			},
+			{
+				ID:                "a-dns",
+				Name:              "DNS resolution check",
+				ProbeType:         "dns",
+				Target:            "example.com",
+				ProbePort:         53,
+				ExpectedDNSAnswer: "93.184.216.34",
+			},
+		},
+	}
+
+	rawCmd, err := json.Marshal(setCmd)
+	if err != nil {
+		t.Fatalf("marshal set_assertions FaultCommand: %v", err)
+	}
+	var cmdKeys map[string]any
+	if err := json.Unmarshal(rawCmd, &cmdKeys); err != nil {
+		t.Fatalf("unmarshal cmd keys: %v", err)
+	}
+	if cmdKeys["action"] != ActionSetAssertions {
+		t.Errorf("expected action=%q, got %v", ActionSetAssertions, cmdKeys["action"])
+	}
+	if cmdKeys["execution_id"] != "exec-42" {
+		t.Errorf("expected execution_id=%q, got %v", "exec-42", cmdKeys["execution_id"])
+	}
+	var decodedCmd FaultCommand
+	if err := json.Unmarshal(rawCmd, &decodedCmd); err != nil {
+		t.Fatalf("unmarshal FaultCommand: %v", err)
+	}
+	if !reflect.DeepEqual(setCmd, decodedCmd) {
+		t.Errorf("set_assertions round-trip mismatch:\n got: %+v\nwant: %+v", decodedCmd, setCmd)
+	}
+
+	ts := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+	frame := AssertionFrame{
+		Type:        FrameAssertionResult,
+		AgentID:     "edge-eu-1",
+		ExecutionID: "exec-42",
+		Timestamp:   ts,
+		Results: []AssertionResult{
+			{
+				AssertionID:        "a-http",
+				Name:               "API health check",
+				Passed:             true,
+				Status:             "PASS",
+				ObservedLatencyMs:  12.4,
+				ObservedHTTPStatus: 200,
+				EvaluatedAt:        ts,
+			},
+			{
+				AssertionID:        "a-dns",
+				Name:               "DNS resolution check",
+				Passed:             false,
+				Status:             "FAIL",
+				ObservedLatencyMs:  18.1,
+				ObservedDNSAnswers: []string{"192.0.2.1"},
+				FailureReason:      `DNS answers [192.0.2.1] did not match expected "93.184.216.34"`,
+				EvaluatedAt:        ts,
+			},
+		},
+	}
+
+	rawFrame, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatalf("marshal AssertionFrame: %v", err)
+	}
+	var frameKeys map[string]any
+	if err := json.Unmarshal(rawFrame, &frameKeys); err != nil {
+		t.Fatalf("unmarshal frame keys: %v", err)
+	}
+	if frameKeys["type"] != FrameAssertionResult {
+		t.Errorf("expected type=%q, got %v", FrameAssertionResult, frameKeys["type"])
+	}
+	if frameKeys["execution_id"] != "exec-42" {
+		t.Errorf("expected execution_id=%q, got %v", "exec-42", frameKeys["execution_id"])
+	}
+	var decodedFrame AssertionFrame
+	if err := json.Unmarshal(rawFrame, &decodedFrame); err != nil {
+		t.Fatalf("unmarshal AssertionFrame: %v", err)
+	}
+	if !reflect.DeepEqual(frame, decodedFrame) {
+		t.Errorf("AssertionFrame round-trip mismatch:\n got: %+v\nwant: %+v", decodedFrame, frame)
 	}
 }
