@@ -424,3 +424,84 @@ func TestAssertionWireContract_RoundTrip(t *testing.T) {
 		t.Errorf("AssertionFrame round-trip mismatch:\n got: %+v\nwant: %+v", decodedFrame, frame)
 	}
 }
+
+func TestHostResourceFaultCommands_RoundTrip(t *testing.T) {
+	cases := []struct {
+		name         string
+		cmd          FaultCommand
+		expectedKeys []string
+	}{
+		{
+			name: "stress_cpu",
+			cmd: FaultCommand{
+				CommandID:   "cmd-cpu-1",
+				Target:      "edge-eu-1",
+				Action:      ActionStressCPU,
+				CPUWorkers:  2,
+				CPULoadPct:  70,
+				DurationSec: 5,
+			},
+			expectedKeys: []string{"action", "cpu_workers", "cpu_load_pct", "duration_sec"},
+		},
+		{
+			name: "stress_memory",
+			cmd: FaultCommand{
+				CommandID:   "cmd-mem-1",
+				Target:      "edge-eu-1",
+				Action:      ActionStressMemory,
+				MemoryMB:    256,
+				MemoryPct:   50,
+				DurationSec: 10,
+			},
+			expectedKeys: []string{"action", "memory_mb", "memory_pct", "duration_sec"},
+		},
+		{
+			name: "fill_disk",
+			cmd: FaultCommand{
+				CommandID:   "cmd-fill-1",
+				Target:      "edge-eu-1",
+				Action:      ActionFillDisk,
+				DiskFillMB:  64,
+				DurationSec: 5,
+			},
+			expectedKeys: []string{"action", "disk_fill_mb", "duration_sec"},
+		},
+		{
+			name: "stress_disk_io",
+			cmd: FaultCommand{
+				CommandID:     "cmd-io-1",
+				Target:        "edge-eu-1",
+				Action:        ActionStressDiskIO,
+				DiskIOWorkers: 2,
+				DiskIOBlockKB: 64,
+				DurationSec:   10,
+			},
+			expectedKeys: []string{"action", "disk_io_workers", "disk_io_block_kb", "duration_sec"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.cmd)
+			if err != nil {
+				t.Fatalf("marshal %s: %v", tc.name, err)
+			}
+			var keys map[string]any
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Fatalf("unmarshal keys for %s: %v", tc.name, err)
+			}
+			for _, k := range tc.expectedKeys {
+				if _, ok := keys[k]; !ok {
+					t.Errorf("missing expected JSON key %q in %s", k, string(raw))
+				}
+			}
+			var decoded FaultCommand
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(tc.cmd, decoded) {
+				t.Errorf("%s round-trip mismatch:\n got: %+v\nwant: %+v", tc.name, decoded, tc.cmd)
+			}
+		})
+	}
+}
