@@ -6,15 +6,21 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -23,6 +29,7 @@ import (
 	"github.com/HealTest/chaos-agent/mesh"
 	"github.com/HealTest/chaos-agent/network"
 	"github.com/HealTest/chaos-agent/pkg/protocol"
+	"github.com/HealTest/chaos-agent/safety"
 )
 
 // AgentConfig holds runtime configuration loaded from config.yaml and environment variables.
@@ -39,7 +46,19 @@ type AgentConfig struct {
 	AnonymizeLocalIP bool     `yaml:"anonymize_local_ip" json:"anonymize_local_ip"`
 }
 
+const (
+	agentUserAgent = "HealTest-Agent/1.0"
+	defaultC2URL   = "wss://127.0.0.1:8080/ws/agent"
+
+	backoffBase    = 1 * time.Second
+	backoffCap     = 30 * time.Second
+	backoffJitter  = 0.20
+	wsWriteTimeout = 2 * time.Second
+)
+
 var (
+	errNotConnected = errors.New("not connected to C2 server")
+
 	currentTarget          = "8.8.8.8"
 	configuredTargets      = []string{"8.8.8.8"}
 	currentProbeType       = "icmp"
@@ -57,6 +76,54 @@ var (
 	bgpMutex               sync.RWMutex
 	immediateTelemetryChan = make(chan protocol.TelemetryFrame, 20)
 )
+
+// wsSession serializes all WebSocket writes and graceful close frames across goroutines.
+type wsSession struct {
+	mu   sync.Mutex
+	conn *websocket.Conn
+}
+
+func (s *wsSession) Set(c *websocket.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conn = c
+}
+
+func (s *wsSession) Clear(c *websocket.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == c {
+		s.conn = nil
+	}
+}
+
+func (s *wsSession) WriteText(data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil {
+		return errNotConnected
+	}
+	_ = s.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	return s.conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func (s *wsSession) CloseGracefully(reason string) {
+	s.mu.Lock()
+	c := s.conn
+	s.conn = nil
+	if c == nil {
+		s.mu.Unlock()
+		return
+	}
+	deadline := time.Now().Add(wsWriteTimeout)
+	_ = c.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason),
+		deadline,
+	)
+	_ = c.Close()
+	s.mu.Unlock()
+}
 
 func getCurrentTarget() string {
 	targetMutex.RLock()
@@ -81,19 +148,7 @@ func getSecondaryTargets(primary string) []string {
 func setConfiguredTargets(targets []string) {
 	targetMutex.Lock()
 	defer targetMutex.Unlock()
-	seen := make(map[string]struct{}, len(targets))
-	out := make([]string, 0, len(targets))
-	for _, tgt := range targets {
-		clean := strings.TrimSpace(tgt)
-		if clean == "" {
-			continue
-		}
-		if _, ok := seen[clean]; ok {
-			continue
-		}
-		seen[clean] = struct{}{}
-		out = append(out, clean)
-	}
+	out := dedupeStrings(targets)
 	if len(out) > 0 {
 		configuredTargets = out
 	}
@@ -155,24 +210,15 @@ func ensureC2ControlPlanePreserved() {
 	if host == "" {
 		return
 	}
-	// Management-plane self-preservation (US-41): always allow established TCP traffic to C2 WebSocket
-	// so drop_all_traffic can never orphan the agent from remote rollback commands.
+	// Management-plane self-preservation: always allow TCP traffic to the active C2 WebSocket
+	// so iptables faults can never orphan the agent from remote rollback commands.
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	exec.Command("sh", "-c", fmt.Sprintf("iptables -C OUTPUT -d %s -p tcp --dport %d -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -d %s -p tcp --dport %d -j ACCEPT", host, c2ControlPort, host, c2ControlPort)).Run()
 }
 
 func cleanupTargets() []string {
 	candidates := []string{sanitizeTarget(getCurrentTarget()), "8.8.8.8", "8.8.4.4", "9.9.9.9"}
-	seen := make(map[string]bool, len(candidates))
-	out := make([]string, 0, len(candidates))
-	for _, t := range candidates {
-		if t == "" || seen[t] {
-			continue
-		}
-		seen[t] = true
-		out = append(out, t)
-	}
-	return out
+	return dedupeStrings(candidates)
 }
 
 func clearDrop() {
@@ -219,13 +265,29 @@ func clearChaos() {
 	bgpMutex.Unlock()
 }
 
-func executeChaos(cmd protocol.FaultCommand) {
+func armFault(fuseMgr *safety.SafetyFuseManager, cmd protocol.FaultCommand) {
+	if fuseMgr == nil {
+		return
+	}
+	dur := fuseMgr.Arm(cmd.Action, cmd.CommandID, cmd.DurationSec)
+	if dur > 0 {
+		log.Printf("[SafetyFuse] Armed %s auto-rollback timer for action=%s", dur, cmd.Action)
+	} else {
+		log.Printf("[SafetyFuse] Unbounded fault authorized for action=%s (protected by C2 disconnect fuse & SIGTERM)", cmd.Action)
+	}
+}
+
+func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string, fuseMgr *safety.SafetyFuseManager) {
 	log.Printf("Executing Chaos: Action=[%s], Target=[%s], TargetIP=[%s]\n", cmd.Action, cmd.Target, cmd.TargetIP)
 
 	switch cmd.Action {
 	case "set_target":
 		if cmd.TargetIP != "" {
-			clearChaos()
+			if fuseMgr != nil && fuseMgr.HasActiveFaults() {
+				fuseMgr.OperatorRestore(cmd.CommandID)
+			} else {
+				clearChaos()
+			}
 			setCurrentTarget(cmd.TargetIP)
 			if cmd.ProbeType != "" {
 				setCurrentProbeConfig(cmd.ProbeType, cmd.ProbePort)
@@ -238,9 +300,9 @@ func executeChaos(cmd protocol.FaultCommand) {
 			if tgt == "" {
 				tgt = getCurrentTarget()
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
-			hops := network.TracePath(ctx, tgt, 15)
+			hops := network.TracePath(tCtx, tgt, 15)
 			if len(hops) > 0 {
 				if encoded, err := json.Marshal(hops); err == nil {
 					bgpMutex.Lock()
@@ -256,54 +318,76 @@ func executeChaos(cmd protocol.FaultCommand) {
 		target := sanitizeTarget(getCurrentTarget())
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		exec.Command("sh", "-c", fmt.Sprintf("iptables -A OUTPUT -d %s -j DROP", target)).Run()
+		armFault(fuseMgr, cmd)
 		log.Printf("SUCCESS: traffic to [%s] dropped (C2 control plane preserved)!\n", target)
 
 	case "clear_drop":
 		clearDrop()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "drop_all_traffic")
+		}
 		log.Println("SUCCESS: drop rule removed!")
 
 	case "packet_loss":
 		clearPacketLoss()
+		ensureC2ControlPlanePreserved()
 		target := sanitizeTarget(getCurrentTarget())
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		exec.Command("sh", "-c", fmt.Sprintf("iptables -A OUTPUT -d %s -m statistic --mode random --probability 0.4 -j DROP", target)).Run()
+		armFault(fuseMgr, cmd)
 		log.Printf("SUCCESS: 40%% packet loss injected to [%s]!\n", target)
 
 	case "inject_packet_loss":
 		clearLatency()
 		exec.Command("sh", "-c", "IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root netem loss 20%").Run()
+		armFault(fuseMgr, cmd)
 		log.Println("SUCCESS: 20% packet loss injected via tc netem!")
 
 	case "clear_packet_loss":
 		clearPacketLoss()
 		clearLatency()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "packet_loss", "inject_packet_loss")
+		}
 		log.Println("SUCCESS: packet loss rule removed!")
 
 	case "add_latency", "inject_latency":
 		clearLatency()
 		exec.Command("sh", "-c", "IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root netem delay 100ms").Run()
+		armFault(fuseMgr, cmd)
 		log.Println("SUCCESS: +100ms network delay injected via tc netem!")
 
 	case "clear_latency":
 		clearLatency()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "add_latency", "inject_latency")
+		}
 		log.Println("SUCCESS: latency delay rule removed!")
 
 	case "add_jitter":
 		clearLatency()
 		exec.Command("sh", "-c", "IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root netem delay 100ms 25ms").Run()
+		armFault(fuseMgr, cmd)
 		log.Println("SUCCESS: Jitter (100ms ±25ms) injected!")
 
 	case "clear_jitter":
 		clearLatency()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "add_jitter")
+		}
 		log.Println("SUCCESS: Jitter rule removed!")
 
 	case "corrupt_packets":
 		clearLatency()
 		exec.Command("sh", "-c", "IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root netem corrupt 5%").Run()
+		armFault(fuseMgr, cmd)
 		log.Println("SUCCESS: 5% packet corruption injected!")
 
 	case "clear_corruption":
 		clearLatency()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "corrupt_packets")
+		}
 		log.Println("SUCCESS: packet corruption rule removed!")
 
 	case "throttle_bandwidth":
@@ -318,10 +402,14 @@ func executeChaos(cmd protocol.FaultCommand) {
 		}
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		exec.Command("sh", "-c", fmt.Sprintf("IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root tbf rate %dkbit burst %dkbit latency 50ms", rate, burst)).Run()
+		armFault(fuseMgr, cmd)
 		log.Printf("SUCCESS: Bandwidth throttled to %d kbps (burst: %d kbit) via tc tbf!\n", rate, burst)
 
 	case "clear_throttle":
 		clearLatency()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "throttle_bandwidth")
+		}
 		log.Println("SUCCESS: Bandwidth throttling rule removed!")
 
 	case "duplicate_packets":
@@ -332,14 +420,19 @@ func executeChaos(cmd protocol.FaultCommand) {
 		}
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		exec.Command("sh", "-c", fmt.Sprintf("IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root netem duplicate %d%% reorder 25%% 50%%", pct)).Run()
+		armFault(fuseMgr, cmd)
 		log.Printf("SUCCESS: %d%% packet duplication and reordering injected via tc netem!\n", pct)
 
 	case "clear_duplication":
 		clearLatency()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "duplicate_packets")
+		}
 		log.Println("SUCCESS: Packet duplication rule removed!")
 
 	case "inject_dns_failure":
 		clearDNS()
+		ensureC2ControlPlanePreserved()
 		if cmd.DNSMode == "delay" {
 			delay := cmd.DNSDelayMs
 			if delay <= 0 {
@@ -353,9 +446,13 @@ func executeChaos(cmd protocol.FaultCommand) {
 			exec.Command("sh", "-c", "iptables -A OUTPUT -p tcp --dport 53 -j DROP").Run()
 			log.Println("SUCCESS: DNS resolution blocked (UDP/TCP port 53 dropped)!")
 		}
+		armFault(fuseMgr, cmd)
 
 	case "clear_dns_failure", "clear_dns":
 		clearDNS()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "inject_dns_failure")
+		}
 		log.Println("SUCCESS: DNS failure rules removed!")
 
 	case "drop_bgp_peer":
@@ -375,6 +472,7 @@ func executeChaos(cmd protocol.FaultCommand) {
 		bgpMutex.Lock()
 		bgpPeerDropped = true
 		bgpMutex.Unlock()
+		armFault(fuseMgr, cmd)
 
 	case "restore_bgp_peer":
 		asn := bgpASN
@@ -393,9 +491,16 @@ func executeChaos(cmd protocol.FaultCommand) {
 		bgpMutex.Lock()
 		bgpPeerDropped = false
 		bgpMutex.Unlock()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, "drop_bgp_peer", "simulate_primary_link_cut", "flap_bgp_route")
+		}
 
 	case "restore_traffic":
-		clearChaos()
+		if fuseMgr != nil {
+			fuseMgr.OperatorRestore(cmd.CommandID)
+		} else {
+			clearChaos()
+		}
 		log.Println("SUCCESS: all chaos restored (Traffic Flowing normally)!")
 
 	case "simulate_primary_link_cut":
@@ -410,6 +515,7 @@ func executeChaos(cmd protocol.FaultCommand) {
 		bgpMutex.Lock()
 		bgpPeerDropped = true
 		bgpMutex.Unlock()
+		armFault(fuseMgr, cmd)
 
 	case "flap_bgp_route":
 		asn := bgpASN
@@ -429,12 +535,16 @@ func executeChaos(cmd protocol.FaultCommand) {
 			interval = time.Duration(cmd.Interval) * time.Second
 		}
 
+		armFault(fuseMgr, cmd)
 		log.Printf("Executing flap_bgp_route on neighbor [%s] (AS %d): %d flaps, interval=%v\n", peer, asn, count, interval)
 
 		go func() {
 			target := getCurrentTarget()
 			metricsChan := network.FlapBGPNeighbor(asn, peer, interval, count, target)
 			for metric := range metricsChan {
+				if ctx.Err() != nil {
+					return
+				}
 				log.Printf("Flap cycle #%d result: Peer=%s, Convergence=%dms\n", metric.FlapIteration, metric.PeerIP, metric.ConvergenceMs)
 				bgpMutex.Lock()
 				totalFlapCount++
@@ -442,10 +552,9 @@ func executeChaos(cmd protocol.FaultCommand) {
 				currentFlaps := totalFlapCount
 				bgpMutex.Unlock()
 
-				// Stream immediate convergence telemetry to C2 server (<1s)
 				select {
 				case immediateTelemetryChan <- protocol.TelemetryFrame{
-					AgentID:       getEnv("AGENT_NAME", "active-node"),
+					AgentID:       agentID,
 					TargetIP:      target,
 					Status:        "UP",
 					Latency:       "reconverged",
@@ -466,49 +575,296 @@ func executeChaos(cmd protocol.FaultCommand) {
 }
 
 func getEnv(key, fallback string) string {
-	if val := os.Getenv(key); val != "" {
+	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
 		return val
 	}
 	return fallback
 }
 
+func parseBoolEnv(key string) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.ParseBool(raw)
+	return err == nil && v
+}
+
+func parseDurationSecEnv(key string, fallbackSec int, allowZero bool) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return time.Duration(fallbackSec) * time.Second
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || (n == 0 && !allowZero) {
+		return time.Duration(fallbackSec) * time.Second
+	}
+	return time.Duration(n) * time.Second
+}
+
+func dedupeStrings(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		clean := strings.TrimSpace(item)
+		if clean == "" {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func parseTargetList(raw string) []string {
+	return dedupeStrings(strings.Split(raw, ","))
+}
+
+func prependUniqueTarget(targets []string, primary string) []string {
+	clean := strings.TrimSpace(primary)
+	if clean == "" {
+		return dedupeStrings(targets)
+	}
+	combined := make([]string, 0, len(targets)+1)
+	combined = append(combined, clean)
+	combined = append(combined, targets...)
+	return dedupeStrings(combined)
+}
+
+func resolveConfigPath(flagPath string) string {
+	if p := strings.TrimSpace(flagPath); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(os.Getenv("CONFIG_PATH")); p != "" {
+		return p
+	}
+	if _, err := os.Stat("config.yaml"); err == nil {
+		return "config.yaml"
+	}
+	if _, err := os.Stat("/app/config.yaml"); err == nil {
+		return "/app/config.yaml"
+	}
+	return "config.yaml"
+}
+
+// loadConfig loads baked-in YAML defaults and applies environment variable
+// overrides on top so container deployments never require mounted config files.
 func loadConfig(filePath string) (*AgentConfig, error) {
 	cfg := &AgentConfig{
-		AgentName: getEnv("AGENT_NAME", "active-node"),
-		Targets:   []string{getEnv("TARGET_IP", "8.8.8.8")},
+		AgentName: "active-node-1",
+		Targets:   []string{"8.8.8.8", "8.8.4.4", "9.9.9.9"},
 		BGPASN:    65001,
 		BGPPeer:   "10.10.10.12",
+		IP:        "127.0.0.1",
+		Region:    "local-node",
+		ProbeType: "icmp",
 	}
 
+	var fileErr error
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return cfg, err
-	}
-
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+		fileErr = err
+	} else if err := yaml.Unmarshal(data, cfg); err != nil {
 		return cfg, fmt.Errorf("failed to parse yaml: %w", err)
 	}
 
+	// Environment variables explicitly override YAML defaults.
+	if v := strings.TrimSpace(os.Getenv("AGENT_NAME")); v != "" {
+		cfg.AgentName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TARGETS")); v != "" {
+		if parsed := parseTargetList(v); len(parsed) > 0 {
+			cfg.Targets = parsed
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TARGET_IP")); v != "" {
+		cfg.Targets = prependUniqueTarget(cfg.Targets, v)
+	}
+	if v := strings.TrimSpace(os.Getenv("BGP_ASN")); v != "" {
+		if asn, convErr := strconv.Atoi(v); convErr == nil && asn > 0 {
+			cfg.BGPASN = asn
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("BGP_PEER")); v != "" {
+		cfg.BGPPeer = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_IP")); v != "" {
+		cfg.IP = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_REGION")); v != "" {
+		cfg.Region = v
+	}
+	if v := strings.TrimSpace(os.Getenv("PROBE_TYPE")); v != "" {
+		cfg.ProbeType = network.NormalizeProbeType(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("PROBE_PORT")); v != "" {
+		if port, convErr := strconv.Atoi(v); convErr == nil && port >= 0 {
+			cfg.ProbePort = port
+		}
+	}
+	if raw, ok := os.LookupEnv("ANONYMIZE_LOCAL_IP"); ok && strings.TrimSpace(raw) != "" {
+		if parsed, convErr := strconv.ParseBool(strings.TrimSpace(raw)); convErr == nil {
+			cfg.AnonymizeLocalIP = parsed
+		}
+	}
+
 	if cfg.AgentName == "" {
-		cfg.AgentName = getEnv("AGENT_NAME", "active-node")
+		cfg.AgentName = "active-node-1"
 	}
 	if len(cfg.Targets) == 0 {
-		cfg.Targets = []string{getEnv("TARGET_IP", "8.8.8.8")}
+		cfg.Targets = []string{"8.8.8.8"}
+	} else {
+		cfg.Targets = dedupeStrings(cfg.Targets)
 	}
-	if cfg.BGPASN == 0 {
+	if cfg.BGPASN <= 0 {
 		cfg.BGPASN = 65001
 	}
 	if cfg.BGPPeer == "" {
 		cfg.BGPPeer = "10.10.10.12"
 	}
 	if cfg.IP == "" {
-		cfg.IP = getEnv("AGENT_IP", "127.0.0.1")
+		cfg.IP = "127.0.0.1"
 	}
 	if cfg.Region == "" {
-		cfg.Region = getEnv("AGENT_REGION", "local-node")
+		cfg.Region = "local-node"
+	}
+	cfg.ProbeType = network.NormalizeProbeType(cfg.ProbeType)
+
+	return cfg, fileErr
+}
+
+func resolveAPIKey() (string, error) {
+	for _, envKey := range []string{"C2_API_KEY", "HEALTEST_API_KEY", "API_KEY"} {
+		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+			return val, nil
+		}
+	}
+	return "", errors.New("missing control-plane API key: set C2_API_KEY or HEALTEST_API_KEY")
+}
+
+func resolveC2URL() string {
+	for _, envKey := range []string{"C2_URL", "HEALTEST_C2_URL"} {
+		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+			return val
+		}
+	}
+	return defaultC2URL
+}
+
+func validateC2URL(rawURL string, allowInsecureWS bool) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errors.New("C2_URL is empty: set C2_URL=wss://<host>/ws/agent")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid C2_URL %q: %w", rawURL, err)
+	}
+	if parsed.Host == "" {
+		return nil, fmt.Errorf("invalid C2_URL %q: missing host", rawURL)
 	}
 
-	return cfg, nil
+	switch strings.ToLower(parsed.Scheme) {
+	case "wss":
+		return parsed, nil
+	case "ws":
+		if !allowInsecureWS {
+			return nil, fmt.Errorf("refusing unencrypted ws:// connection to %q: switch to wss:// for TLS transport, or set ALLOW_INSECURE_WS=true / --allow-insecure-ws for local lab testing", rawURL)
+		}
+		return parsed, nil
+	default:
+		return nil, fmt.Errorf("unsupported C2_URL scheme %q: expected wss:// (or ws:// with ALLOW_INSECURE_WS=true)", parsed.Scheme)
+	}
+}
+
+func buildWebSocketDialer(caCertPath string) (*websocket.Dialer, error) {
+	dialer := *websocket.DefaultDialer
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+
+	if caPath := strings.TrimSpace(caCertPath); caPath != "" {
+		caPEM, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA_CERT_PATH %q: %w", caPath, err)
+		}
+		pool, _ := x509.SystemCertPool()
+		if pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("CA_CERT_PATH %q contains no valid PEM certificates", caPath)
+		}
+		tlsCfg.RootCAs = pool
+		log.Printf("[TLS] Loaded custom CA certificate bundle from %s", caPath)
+	}
+
+	dialer.TLSClientConfig = tlsCfg
+	return &dialer, nil
+}
+
+// nextBackoff returns an exponentially increasing reconnect delay starting at
+// 1s (1s, 2s, 4s, 8s, 16s, capped at 30s) with ±20% jitter.
+func nextBackoff(attempt int) time.Duration {
+	return nextBackoffWithRand(attempt, rand.Float64())
+}
+
+func nextBackoffWithRand(attempt int, r float64) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	var base time.Duration
+	if attempt >= 5 {
+		base = backoffCap
+	} else {
+		base = backoffBase << attempt
+		if base > backoffCap {
+			base = backoffCap
+		}
+	}
+	if r < 0 {
+		r = 0
+	} else if r > 1 {
+		r = 1
+	}
+	factor := (1.0 - backoffJitter) + (2.0 * backoffJitter * r)
+	delay := time.Duration(float64(base) * factor)
+	if delay > backoffCap {
+		delay = backoffCap
+	}
+	return delay
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func flushPendingAcks(session *wsSession, fuseMgr *safety.SafetyFuseManager, agentID string) error {
+	pending := fuseMgr.DrainPendingAcks()
+	for i, ack := range pending {
+		ackBytes, err := json.Marshal(ack)
+		if err != nil {
+			continue
+		}
+		if err := session.WriteText(ackBytes); err != nil {
+			for _, remaining := range pending[i:] {
+				fuseMgr.RequeueAck(remaining)
+			}
+			return err
+		}
+		log.Printf("[%s] Flushed queued RollbackAck (reason=%s, success=%t)", agentID, ack.Reason, ack.Success)
+	}
+	return nil
 }
 
 func loadEnv(filePath string) {
@@ -534,96 +890,135 @@ func loadEnv(filePath string) {
 	}
 }
 
-const agentUserAgent = "HealTest-Agent/1.0"
-
 func main() {
+	configFlag := flag.String("config", "", "Path to YAML configuration file (overrides CONFIG_PATH)")
+	allowInsecureWSFlag := flag.Bool("allow-insecure-ws", false, "Allow plaintext ws:// C2 connections (local lab testing only)")
+	flag.Parse()
+
 	loadEnv(".env")
 
-	cfg, err := loadConfig("config.yaml")
+	cfgPath := resolveConfigPath(*configFlag)
+	cfg, err := loadConfig(cfgPath)
 	if err != nil {
-		log.Printf("Notice: could not load config.yaml (%v), using default/env configuration", err)
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("Notice: config file %q not found, using built-in/env defaults", cfgPath)
+		} else {
+			log.Fatalf("Fatal: invalid configuration file %q: %v", cfgPath, err)
+		}
 	} else {
-		log.Printf("Loaded configuration: AgentName=%s, Targets=%v, BGP ASN=%d, Peer=%s", cfg.AgentName, cfg.Targets, cfg.BGPASN, cfg.BGPPeer)
+		log.Printf("Loaded configuration (%s): AgentName=%s, Targets=%v, BGP ASN=%d, Peer=%s, Probe=%s", cfgPath, cfg.AgentName, cfg.Targets, cfg.BGPASN, cfg.BGPPeer, cfg.ProbeType)
+	}
+
+	apiKey, err := resolveAPIKey()
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
+
+	allowInsecureWS := *allowInsecureWSFlag || parseBoolEnv("ALLOW_INSECURE_WS")
+	c2URL := resolveC2URL()
+	parsedC2URL, err := validateC2URL(c2URL, allowInsecureWS)
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
+
+	c2ControlHost, c2ControlPort = network.ExtractC2HostPort(c2URL)
+	if strings.EqualFold(parsedC2URL.Scheme, "ws") {
+		log.Printf("[SECURITY NOTICE] Plaintext ws:// transport enabled via ALLOW_INSECURE_WS / --allow-insecure-ws for %s (use wss:// in production).", parsedC2URL.Host)
+	}
+
+	wsDialer, err := buildWebSocketDialer(os.Getenv("CA_CERT_PATH"))
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
 	}
 
 	bgpASN = cfg.BGPASN
 	bgpPeer = cfg.BGPPeer
-
 	agentID := cfg.AgentName
-	c2URL := getEnv("C2_URL", "ws://127.0.0.1:8080/ws/agent")
-	apiKey := getEnv("C2_API_KEY", getEnv("API_KEY", "healtest-secure-api-key-2026"))
 
-	// Parse C2 host/port for management-plane iptables protection & TLS posture warning
-	c2ControlHost, c2ControlPort = network.ExtractC2HostPort(c2URL)
-	parsedC2URL, parseErr := url.Parse(c2URL)
-	if parseErr == nil && strings.EqualFold(parsedC2URL.Scheme, "ws") && c2ControlHost != "" &&
-		c2ControlHost != "localhost" && c2ControlHost != "127.0.0.1" && c2ControlHost != "::1" {
-		log.Printf("[SECURITY WARNING] Connecting over unencrypted WebSocket to non-loopback host %s. Use wss:// with TLS in production.", c2ControlHost)
-	}
-
-	// Build WebSocket dialer with optional custom CA certificate bundle (US-37)
-	wsDialer := *websocket.DefaultDialer
-	if caPath := strings.TrimSpace(os.Getenv("CA_CERT_PATH")); caPath != "" {
-		if caPEM, readErr := os.ReadFile(caPath); readErr == nil {
-			pool, _ := x509.SystemCertPool()
-			if pool == nil {
-				pool = x509.NewCertPool()
-			}
-			if pool.AppendCertsFromPEM(caPEM) {
-				wsDialer.TLSClientConfig = &tls.Config{
-					MinVersion: tls.VersionTLS12,
-					RootCAs:    pool,
-				}
-				log.Printf("[TLS] Loaded custom CA certificate bundle from %s", caPath)
-			}
-		} else {
-			log.Printf("[TLS] Warning: failed to read CA_CERT_PATH %s: %v", caPath, readErr)
-		}
-	}
-
-	// GDPR edge-level anonymization (US-35)
-	anonymizeLocal := cfg.AnonymizeLocalIP || strings.EqualFold(os.Getenv("ANONYMIZE_LOCAL_IP"), "true")
-	if anonymizeLocal {
+	// GDPR edge-level anonymization
+	if cfg.AnonymizeLocalIP {
 		cfg.IP = ""
 	}
 
-	if cfg.ProbeType != "" {
-		setCurrentProbeConfig(cfg.ProbeType, cfg.ProbePort)
-	}
+	setCurrentProbeConfig(cfg.ProbeType, cfg.ProbePort)
+	setConfiguredTargets(cfg.Targets)
+	setCurrentTarget(cfg.Targets[0])
 
-	if len(cfg.Targets) > 0 {
-		setConfiguredTargets(cfg.Targets)
-		setCurrentTarget(cfg.Targets[0])
-	} else {
-		defaultTarget := getEnv("TARGET_IP", "8.8.8.8")
-		setConfiguredTargets([]string{defaultTarget})
-		setCurrentTarget(defaultTarget)
-	}
+	session := &wsSession{}
+	allowUnbounded := parseBoolEnv("ALLOW_UNBOUNDED_FAULTS")
+	defaultFuse := parseDurationSecEnv("DEFAULT_SAFETY_FUSE_SEC", 15, allowUnbounded)
+	disconnectRollback := parseDurationSecEnv("DISCONNECT_ROLLBACK_SEC", 15, false)
+
+	fuseMgr := safety.NewSafetyFuseManager(safety.Config{
+		AgentID:            agentID,
+		DefaultFuse:        defaultFuse,
+		DisconnectRollback: disconnectRollback,
+		AllowUnbounded:     allowUnbounded,
+		SendAck: func(ack protocol.RollbackAck) error {
+			ackBytes, marshalErr := json.Marshal(ack)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if writeErr := session.WriteText(ackBytes); writeErr != nil {
+				return writeErr
+			}
+			log.Printf("[%s] Sent RollbackAck (reason=%s, success=%t)", agentID, ack.Reason, ack.Success)
+			return nil
+		},
+	})
+	fuseMgr.RegisterCleanup("network", func() error {
+		clearChaos()
+		return nil
+	})
+
+	// Startup orphan cleanup before dialing C2: preserve C2 control-plane rules and purge leftover faults.
+	log.Printf("[%s] Running startup orphan-rule cleanup...", agentID)
+	ensureC2ControlPlanePreserved()
+	fuseMgr.RunStartupCleanup()
+
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
 
 	prober := mesh.NewProber(agentID, 2*time.Second)
 	meshTelemetryChan := make(chan protocol.MeshTelemetryMessage, 20)
-	proberCtx, proberCancel := context.WithCancel(context.Background())
-	defer proberCancel()
-	go prober.Start(proberCtx, meshTelemetryChan)
+	go prober.Start(rootCtx, meshTelemetryChan)
 
+	reconnectAttempt := 0
 	for {
+		if rootCtx.Err() != nil {
+			log.Printf("[%s] Shutdown signal received; rolling back active faults...", agentID)
+			fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+			session.CloseGracefully("agent shutting down")
+			return
+		}
+
 		log.Printf("[%s] Connecting to C2 Server at %s...", agentID, c2URL)
 		headers := http.Header{}
 		headers.Set("User-Agent", agentUserAgent)
-		if apiKey != "" {
-			headers.Set("Authorization", "Bearer "+apiKey)
-			headers.Set("X-API-Key", apiKey)
-		}
-		conn, _, err := wsDialer.Dial(c2URL, headers)
+		headers.Set("Authorization", "Bearer "+apiKey)
+		headers.Set("X-API-Key", apiKey)
+
+		conn, _, err := wsDialer.DialContext(rootCtx, c2URL, headers)
 		if err != nil {
-			log.Printf("[%s] Connection failed: %v. Retrying in 3s...", agentID, err)
-			time.Sleep(3 * time.Second)
+			if rootCtx.Err() != nil {
+				log.Printf("[%s] Shutdown signal received during dial; rolling back active faults...", agentID)
+				fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+				return
+			}
+			delay := nextBackoff(reconnectAttempt)
+			reconnectAttempt++
+			log.Printf("[%s] Connection failed: %v. Retrying in %v...", agentID, err, delay.Round(10*time.Millisecond))
+			if !sleepContext(rootCtx, delay) {
+				log.Printf("[%s] Shutdown signal received during backoff; rolling back active faults...", agentID)
+				fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+				return
+			}
 			continue
 		}
 
+		session.Set(conn)
 		log.Printf("[%s] Connected successfully to C2 Server!", agentID)
 
-		// Send Registration JSON message immediately upon connecting
 		regMsg := protocol.AgentHello{
 			Type:            protocol.FrameRegistration,
 			ProtocolVersion: protocol.CurrentProtocolVersion,
@@ -634,23 +1029,37 @@ func main() {
 			Port:            cfg.Port,
 			Region:          cfg.Region,
 		}
-		if regBytes, err := json.Marshal(regMsg); err == nil {
-			if err := conn.WriteMessage(websocket.TextMessage, regBytes); err != nil {
-				log.Printf("[%s] Failed to send registration message: %v", agentID, err)
-			} else {
-				log.Printf("[%s] Sent registration message (protocol %s) with targets: %v (Region: %s)", agentID, regMsg.ProtocolVersion, cfg.Targets, cfg.Region)
+		regBytes, marshalErr := json.Marshal(regMsg)
+		if marshalErr != nil || session.WriteText(regBytes) != nil {
+			log.Printf("[%s] Failed to send registration message; closing connection", agentID)
+			session.Clear(conn)
+			_ = conn.Close()
+			delay := nextBackoff(reconnectAttempt)
+			reconnectAttempt++
+			if !sleepContext(rootCtx, delay) {
+				fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+				return
 			}
+			continue
+		}
+
+		log.Printf("[%s] Sent registration message (protocol %s) with targets: %v (Region: %s)", agentID, regMsg.ProtocolVersion, cfg.Targets, cfg.Region)
+		reconnectAttempt = 0
+		fuseMgr.OnC2Reconnected()
+
+		if err := flushPendingAcks(session, fuseMgr, agentID); err != nil {
+			log.Printf("[%s] Failed to flush queued RollbackAcks: %v", agentID, err)
 		}
 
 		done := make(chan struct{})
-
-		// Goroutine to listen for incoming chaos commands & mesh updates
 		go func(c *websocket.Conn) {
 			defer close(done)
 			for {
-				_, message, err := c.ReadMessage()
-				if err != nil {
-					log.Printf("[%s] C2 connection lost: %v", agentID, err)
+				_, message, readErr := c.ReadMessage()
+				if readErr != nil {
+					if rootCtx.Err() == nil {
+						log.Printf("[%s] C2 connection lost: %v", agentID, readErr)
+					}
 					return
 				}
 
@@ -663,7 +1072,7 @@ func main() {
 
 				var cmd protocol.FaultCommand
 				if err := json.Unmarshal(message, &cmd); err == nil && cmd.Action != "" {
-					executeChaos(cmd)
+					executeChaos(rootCtx, cmd, agentID, fuseMgr)
 				} else {
 					log.Printf("[%s] >> Raw Message: %s", agentID, message)
 				}
@@ -676,23 +1085,29 @@ func main() {
 
 		for connected {
 			select {
+			case <-rootCtx.Done():
+				ticker.Stop()
+				log.Printf("[%s] Shutdown signal received; rolling back active faults and closing WebSocket...", agentID)
+				fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+				session.CloseGracefully("agent shutting down")
+				return
+
 			case <-done:
 				connected = false
 
 			case meshPayload := <-meshTelemetryChan:
 				jsonData, _ := json.Marshal(meshPayload)
-				if err := conn.WriteMessage(websocket.TextMessage, jsonData); err != nil {
+				if err := session.WriteText(jsonData); err != nil {
 					log.Printf("[%s] Failed to send mesh telemetry: %v", agentID, err)
 					connected = false
-					break
 				}
 
 			case immediatePayload := <-immediateTelemetryChan:
 				jsonData, _ := json.Marshal(immediatePayload)
-				if err := conn.WriteMessage(websocket.TextMessage, jsonData); err != nil {
+				if err := session.WriteText(jsonData); err != nil {
 					log.Printf("[%s] Failed to send immediate telemetry: %v", agentID, err)
 					connected = false
-					break
+					continue
 				}
 				log.Printf("[%s] Streamed immediate convergence metric to C2: %dms (flaps: %d)", agentID, immediatePayload.ConvergenceMs, immediatePayload.FlapCount)
 
@@ -707,7 +1122,7 @@ func main() {
 				}
 				tickCount++
 
-				probeCtx, probeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				probeCtx, probeCancel := context.WithTimeout(rootCtx, 3*time.Second)
 				probeResults := network.RunProbesConcurrently(probeCtx, probeType, probeTargets, probePort)
 				probeCancel()
 				probeRes := probeResults[ip]
@@ -723,13 +1138,13 @@ func main() {
 				activePeers := network.GetActiveBGPPeers(isDropped)
 				activeNextHop, activePath := network.GetActiveRoutePath(ip, isDropped)
 
-				// Trigger background hop-by-hop path trace whenever BGP next-hop changes (US-42)
+				// Trigger background hop-by-hop path trace whenever BGP next-hop changes
 				if activeNextHop != "" && activeNextHop != prevNextHop {
 					bgpMutex.Lock()
 					lastRecordedNextHop = activeNextHop
 					bgpMutex.Unlock()
 					go func(tgt string) {
-						tCtx, tCancel := context.WithTimeout(context.Background(), 6*time.Second)
+						tCtx, tCancel := context.WithTimeout(rootCtx, 6*time.Second)
 						defer tCancel()
 						hops := network.TracePath(tCtx, tgt, 15)
 						if len(hops) > 0 {
@@ -762,10 +1177,10 @@ func main() {
 				}
 
 				jsonData, _ := json.Marshal(payload)
-				if err := conn.WriteMessage(websocket.TextMessage, jsonData); err != nil {
+				if err := session.WriteText(jsonData); err != nil {
 					log.Printf("[%s] Failed to send telemetry: %v", agentID, err)
 					connected = false
-					break
+					continue
 				}
 
 				for _, secTarget := range secondaryTargets {
@@ -789,7 +1204,7 @@ func main() {
 						TLSMs:         secRes.TLSMs,
 					}
 					secBytes, _ := json.Marshal(secPayload)
-					if err := conn.WriteMessage(websocket.TextMessage, secBytes); err != nil {
+					if err := session.WriteText(secBytes); err != nil {
 						log.Printf("[%s] Failed to send telemetry for %s: %v", agentID, secTarget, err)
 						connected = false
 						break
@@ -799,8 +1214,21 @@ func main() {
 		}
 
 		ticker.Stop()
-		conn.Close()
-		log.Printf("[%s] Disconnected. Reconnecting in 3s...", agentID)
-		time.Sleep(3 * time.Second)
+		session.Clear(conn)
+		_ = conn.Close()
+
+		if rootCtx.Err() != nil {
+			fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+			return
+		}
+
+		fuseMgr.OnC2Disconnected()
+		delay := nextBackoff(reconnectAttempt)
+		reconnectAttempt++
+		log.Printf("[%s] Disconnected. Reconnecting in %v...", agentID, delay.Round(10*time.Millisecond))
+		if !sleepContext(rootCtx, delay) {
+			fuseMgr.RollbackAll(safety.ReasonSignalShutdown)
+			return
+		}
 	}
 }
