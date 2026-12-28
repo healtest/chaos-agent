@@ -9,7 +9,7 @@
 - **Outbound-Only Encrypted Control Channel:** Initiates a persistent outbound `wss://` WebSocket connection using Bearer / `X-API-Key` authentication—no inbound ports are opened on the monitored host. Plaintext `ws://` is **rejected by default** unless explicitly enabled via `ALLOW_INSECURE_WS=true` or `--allow-insecure-ws` for local lab testing.
 - **Resilient Reconnects:** Uses capped exponential backoff (`1s` → `2s` → `4s` → `8s` → `16s` → `30s` max) with `±20%` jitter, resetting immediately to `1s` once a WebSocket handshake succeeds.
 - **Autonomous Safety Fuse (`safety/fuse.go`):** Enforces an agent-side dead-man's switch (default `15s`), C2-disconnect auto-rollback, startup orphan-rule cleanup, and graceful `SIGTERM`/`SIGINT` rollback so dropped links or crashes cannot strand a host with active faults.
-- **Multi-Protocol Synthetic Probes (`network/probes.go`):** Concurrent `icmp`, `tcp`, `http`/`https` (with DNS/TCP/TLS timing breakdown), and `dns` probes plus hop-by-hop path tracing (`TracePath`).
+- **Multi-Protocol Synthetic Probes & Steady-State Assertions (`network/probes.go`):** Concurrent `icmp`, `tcp`, `http`/`https` (with DNS/TCP/TLS timing breakdown), and `dns` (capturing up to 16 resolved IP records) probes, hop-by-hop path tracing (`TracePath`), and deterministic steady-state assertion evaluation (`EvaluateAssertion`, `RunAssertionsConcurrently`).
 - **Mesh Peer Probing (`mesh/prober.go`):** Pairwise latency, packet loss, and jitter probing across connected agents on `mesh_update` broadcasts.
 - **FRRouting BGP Control (`network/bgp.go`):** BGP neighbor shutdown, restoration, flapping, and FIB convergence benchmarking via CLI-only `vtysh` subprocess calls.
 - **TLS & Edge Privacy:** Runtime container images ship with Debian `ca-certificates` (`/etc/ssl/certs/ca-certificates.crt`) for out-of-the-box `wss://` verification, optional custom CA merging via `CA_CERT_PATH` (TLS 1.2+ minimum), and edge-level IP anonymization via `ANONYMIZE_LOCAL_IP=true`.
@@ -40,7 +40,31 @@ import "github.com/HealTest/chaos-agent/pkg/protocol"
 
 - **Protocol Version:** `protocol.CurrentProtocolVersion` (`"1.0"`). The agent sends `"protocol_version": "1.0"` in its initial `AgentHello` (`type: "registration"`) frame.
 - **Version Negotiation:** `protocol.ValidateProtocolVersion(version)` accepts `""` (legacy v0 compatibility) and any major-version `"1.x"` string, rejecting malformed strings or incompatible major versions (e.g., `"0.9"`, `"2.0"`).
-- **Canonical Wire Types:** `AgentHello` (alias `RegistrationMessage`), `FaultCommand` (alias `ChaosCommand`), `TelemetryFrame`, `ProbeResult`, `PathHop`, `RollbackAck`, `MeshPeer`, `MeshUpdateMessage`, `MeshProbeResult`, and `MeshTelemetryMessage`.
+- **Canonical Wire Types:** `AgentHello` (alias `RegistrationMessage`), `FaultCommand` (alias `ChaosCommand`, including `execution_id` and `assertions` for `set_assertions`/`clear_assertions`), `TelemetryFrame`, `ProbeResult` (including `dns_answers`), `PathHop`, `RollbackAck`, `AssertionSpec`, `AssertionResult`, `AssertionFrame` (`type: "assertion_result"`), `MeshPeer`, `MeshUpdateMessage`, `MeshProbeResult`, and `MeshTelemetryMessage`.
+
+### Steady-State Assertion Wire Frames (`AssertionFrame`)
+
+During scenario execution, C2 activates edge-side steady-state probes via `FaultCommand` (`action: "set_assertions"`, `execution_id`, `assertions: []AssertionSpec`) and clears them with `action: "clear_assertions"` (also cleared automatically by `clearChaos()` / safety-fuse rollback). While active, the agent evaluates all assertions concurrently on each 2-second probe tick and streams an `AssertionFrame`:
+
+```json
+{
+  "type": "assertion_result",
+  "agent_id": "edge-node-1",
+  "execution_id": "exec-1",
+  "results": [
+    {
+      "assertion_id": "api-health",
+      "name": "API 200 SLA",
+      "passed": true,
+      "status": "PASS",
+      "observed_latency_ms": 12.4,
+      "observed_http_status": 200,
+      "evaluated_at": "2026-12-28T14:00:00Z"
+    }
+  ],
+  "timestamp": "2026-12-28T14:00:00Z"
+}
+```
 
 ## Configuration & Environment Precedence
 
