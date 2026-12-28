@@ -1,0 +1,50 @@
+name: CI - Test & Verify Chaos Agent
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Go Vet, Race Tests & Docker Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ./go.mod
+
+      - name: Check Go Formatting
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go Tests with Race Detector
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race ./...
+
+      - name: Run Protocol Verification Suite
+        run: bash tests/protocol_test.sh
+
+      - name: Build Local Docker Image & Verify Runtime Assets
+        run: |
+          docker build -t chaos-agent-ci .
+          docker run --rm --entrypoint test chaos-agent-ci -f /etc/ssl/certs/ca-certificates.crt
+          docker run --rm --entrypoint test chaos-agent-ci -f /app/config.yaml
