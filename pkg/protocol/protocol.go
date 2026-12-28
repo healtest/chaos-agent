@@ -27,7 +27,7 @@ const (
 	ActionClearAssertions = "clear_assertions"
 )
 
-// Canonical FaultCommand actions for host CPU, memory, and disk chaos primitives.
+// Canonical FaultCommand actions for host CPU, memory, disk, and process chaos primitives.
 const (
 	ActionStressCPU         = "stress_cpu"
 	ActionClearStressCPU    = "clear_stress_cpu"
@@ -37,6 +37,13 @@ const (
 	ActionClearDiskIO       = "clear_disk_io"
 	ActionFillDisk          = "fill_disk"
 	ActionClearDiskFill     = "clear_disk_fill"
+	ActionKillProcess       = "kill_process"
+)
+
+// Canonical FaultCommand actions for L7 dependency chaos primitives.
+const (
+	ActionInjectTCPFault = "inject_tcp_fault"
+	ActionClearTCPFault  = "clear_tcp_fault"
 )
 
 // AgentHello is sent over WebSocket when the agent first connects to the C2 server.
@@ -57,29 +64,34 @@ type RegistrationMessage = AgentHello
 
 // FaultCommand represents an incoming fault-injection or recovery instruction from the C2 server.
 type FaultCommand struct {
-	CommandID     string          `json:"command_id,omitempty"`
-	Target        string          `json:"target"`
-	Action        string          `json:"action"`
-	TargetIP      string          `json:"target_ip,omitempty"`
-	ASN           int             `json:"asn,omitempty"`
-	Count         int             `json:"count,omitempty"`
-	Interval      int             `json:"interval,omitempty"`
-	RateKbps      int             `json:"rate_kbps,omitempty"`     // For bandwidth throttling
-	DuplicatePct  int             `json:"duplicate_pct,omitempty"` // For packet duplication
-	DNSMode       string          `json:"dns_mode,omitempty"`      // "drop", "delay", "corrupt"
-	DNSDelayMs    int             `json:"dns_delay_ms,omitempty"`  // Delay in ms
-	ProbeType     string          `json:"probe_type,omitempty"`
-	ProbePort     int             `json:"probe_port,omitempty"`
-	DurationSec   int             `json:"duration_sec,omitempty"`
-	ExecutionID   string          `json:"execution_id,omitempty"`
-	Assertions    []AssertionSpec `json:"assertions,omitempty"`
-	CPUWorkers    int             `json:"cpu_workers,omitempty"`
-	CPULoadPct    int             `json:"cpu_load_pct,omitempty"`
-	MemoryMB      int             `json:"memory_mb,omitempty"`
-	MemoryPct     int             `json:"memory_pct,omitempty"`
-	DiskFillMB    int             `json:"disk_fill_mb,omitempty"`
-	DiskIOBlockKB int             `json:"disk_io_block_kb,omitempty"`
-	DiskIOWorkers int             `json:"disk_io_workers,omitempty"`
+	CommandID       string          `json:"command_id,omitempty"`
+	Target          string          `json:"target"`
+	Action          string          `json:"action"`
+	TargetIP        string          `json:"target_ip,omitempty"`
+	ASN             int             `json:"asn,omitempty"`
+	Count           int             `json:"count,omitempty"`
+	Interval        int             `json:"interval,omitempty"`
+	RateKbps        int             `json:"rate_kbps,omitempty"`         // For bandwidth throttling
+	DuplicatePct    int             `json:"duplicate_pct,omitempty"`     // For packet duplication
+	DNSMode         string          `json:"dns_mode,omitempty"`          // "drop", "timeout", "delay", "nxdomain"
+	DNSDelayMs      int             `json:"dns_delay_ms,omitempty"`      // Delay in ms
+	DNSTargetDomain string          `json:"dns_target_domain,omitempty"` // Optional domain scope for DNS NXDOMAIN
+	TargetPort      int             `json:"target_port,omitempty"`       // 1..65535 for port-scoped TCP faults
+	TCPMode         string          `json:"tcp_mode,omitempty"`          // "drop" | "reset"
+	ProbeType       string          `json:"probe_type,omitempty"`
+	ProbePort       int             `json:"probe_port,omitempty"`
+	DurationSec     int             `json:"duration_sec,omitempty"`
+	ExecutionID     string          `json:"execution_id,omitempty"`
+	Assertions      []AssertionSpec `json:"assertions,omitempty"`
+	CPUWorkers      int             `json:"cpu_workers,omitempty"`
+	CPULoadPct      int             `json:"cpu_load_pct,omitempty"`
+	MemoryMB        int             `json:"memory_mb,omitempty"`
+	MemoryPct       int             `json:"memory_pct,omitempty"`
+	DiskFillMB      int             `json:"disk_fill_mb,omitempty"`
+	DiskIOBlockKB   int             `json:"disk_io_block_kb,omitempty"`
+	DiskIOWorkers   int             `json:"disk_io_workers,omitempty"`
+	ProcessName     string          `json:"process_name,omitempty"`
+	Signal          string          `json:"signal,omitempty"` // "SIGTERM" (default) | "SIGKILL"
 }
 
 // ChaosCommand is a transition alias for FaultCommand.

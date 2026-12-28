@@ -478,6 +478,42 @@ func TestHostResourceFaultCommands_RoundTrip(t *testing.T) {
 			},
 			expectedKeys: []string{"action", "disk_io_workers", "disk_io_block_kb", "duration_sec"},
 		},
+		{
+			name: "kill_process",
+			cmd: FaultCommand{
+				CommandID:   "cmd-kill-1",
+				Target:      "edge-eu-1",
+				Action:      ActionKillProcess,
+				ProcessName: "demo-app",
+				Signal:      "SIGTERM",
+			},
+			expectedKeys: []string{"action", "process_name", "signal"},
+		},
+		{
+			name: "inject_tcp_fault",
+			cmd: FaultCommand{
+				CommandID:   "cmd-tcp-1",
+				Target:      "edge-eu-1",
+				Action:      ActionInjectTCPFault,
+				TargetIP:    "10.10.10.254",
+				TargetPort:  5432,
+				TCPMode:     "reset",
+				DurationSec: 15,
+			},
+			expectedKeys: []string{"action", "target_ip", "target_port", "tcp_mode", "duration_sec"},
+		},
+		{
+			name: "inject_dns_nxdomain",
+			cmd: FaultCommand{
+				CommandID:       "cmd-dns-1",
+				Target:          "edge-eu-1",
+				Action:          "inject_dns_failure",
+				DNSMode:         "nxdomain",
+				DNSTargetDomain: "api.example.com",
+				DurationSec:     15,
+			},
+			expectedKeys: []string{"action", "dns_mode", "dns_target_domain", "duration_sec"},
+		},
 	}
 
 	for _, tc := range cases {
