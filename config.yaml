@@ -8,3 +8,4 @@ bgp_peer: "10.10.10.12"
 probe_type: "icmp"
 probe_port: 0
 anonymize_local_ip: false
+allowed_kill_processes: []

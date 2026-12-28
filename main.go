@@ -35,16 +35,17 @@ import (
 
 // AgentConfig holds runtime configuration loaded from config.yaml and environment variables.
 type AgentConfig struct {
-	AgentName        string   `yaml:"agent_name" json:"agent_name"`
-	Targets          []string `yaml:"targets" json:"targets"`
-	BGPASN           int      `yaml:"bgp_asn" json:"bgp_asn"`
-	BGPPeer          string   `yaml:"bgp_peer" json:"bgp_peer"`
-	IP               string   `yaml:"ip" json:"ip"`
-	Port             int      `yaml:"port" json:"port"`
-	Region           string   `yaml:"region" json:"region"`
-	ProbeType        string   `yaml:"probe_type" json:"probe_type"`
-	ProbePort        int      `yaml:"probe_port" json:"probe_port"`
-	AnonymizeLocalIP bool     `yaml:"anonymize_local_ip" json:"anonymize_local_ip"`
+	AgentName            string   `yaml:"agent_name" json:"agent_name"`
+	Targets              []string `yaml:"targets" json:"targets"`
+	BGPASN               int      `yaml:"bgp_asn" json:"bgp_asn"`
+	BGPPeer              string   `yaml:"bgp_peer" json:"bgp_peer"`
+	IP                   string   `yaml:"ip" json:"ip"`
+	Port                 int      `yaml:"port" json:"port"`
+	Region               string   `yaml:"region" json:"region"`
+	ProbeType            string   `yaml:"probe_type" json:"probe_type"`
+	ProbePort            int      `yaml:"probe_port" json:"probe_port"`
+	AnonymizeLocalIP     bool     `yaml:"anonymize_local_ip" json:"anonymize_local_ip"`
+	AllowedKillProcesses []string `yaml:"allowed_kill_processes" json:"allowed_kill_processes"`
 }
 
 const (
@@ -81,8 +82,42 @@ var (
 	stressMgr              = host.NewStressManager()
 	hostMgrMu              sync.RWMutex
 	diskMgr                *host.DiskManager
+	allowedKillProcesses   []string
+	processLister          host.ProcessLister
+	processSignaler        host.Signaler
+	l7Mgr                  = network.NewL7FaultManager(ensureC2ControlPlanePreserved)
 	immediateTelemetryChan = make(chan protocol.TelemetryFrame, 20)
 )
+
+func setAllowedKillProcesses(procs []string) {
+	hostMgrMu.Lock()
+	allowedKillProcesses = dedupeStrings(procs)
+	hostMgrMu.Unlock()
+}
+
+func getAllowedKillProcesses() []string {
+	hostMgrMu.RLock()
+	defer hostMgrMu.RUnlock()
+	if len(allowedKillProcesses) == 0 {
+		return nil
+	}
+	out := make([]string, len(allowedKillProcesses))
+	copy(out, allowedKillProcesses)
+	return out
+}
+
+func getL7Manager() *network.L7FaultManager {
+	hostMgrMu.RLock()
+	mgr := l7Mgr
+	hostMgrMu.RUnlock()
+	return mgr
+}
+
+func setL7Manager(mgr *network.L7FaultManager) {
+	hostMgrMu.Lock()
+	l7Mgr = mgr
+	hostMgrMu.Unlock()
+}
 
 func setDiskManager(dm *host.DiskManager) {
 	hostMgrMu.Lock()
@@ -333,6 +368,9 @@ func clearLatency() {
 }
 
 func clearDNS() {
+	if mgr := getL7Manager(); mgr != nil {
+		_ = mgr.ClearDNSFaults()
+	}
 	for i := 0; i < 5; i++ {
 		exec.Command("sh", "-c", "iptables -D OUTPUT -p udp --dport 53 -j DROP 2>/dev/null").Run()
 		exec.Command("sh", "-c", "iptables -D OUTPUT -p tcp --dport 53 -j DROP 2>/dev/null").Run()
@@ -345,6 +383,9 @@ func clearChaos() {
 	clearPacketLoss()
 	clearLatency()
 	clearDNS()
+	if mgr := getL7Manager(); mgr != nil {
+		_ = mgr.ClearAllL7Faults()
+	}
 	clearActiveAssertions()
 	if stressMgr != nil {
 		_ = stressMgr.StopAll()
@@ -463,6 +504,71 @@ func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string
 			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionFillDisk)
 		}
 		log.Println("SUCCESS: Temp disk fill cleared!")
+
+	case protocol.ActionKillProcess:
+		allowlist := getAllowedKillProcesses()
+		hostMgrMu.RLock()
+		lister := processLister
+		signaler := processSignaler
+		hostMgrMu.RUnlock()
+
+		outcome, err := host.KillAllowlistedProcess(cmd.ProcessName, cmd.Signal, allowlist, lister, signaler)
+		if err != nil {
+			log.Printf("kill_process denied/failed (process=%q, signal=%q): %v\n", cmd.ProcessName, cmd.Signal, err)
+			if fuseMgr != nil {
+				fuseMgr.EmitAck(protocol.RollbackAck{
+					Type:      protocol.FrameRollbackAck,
+					AgentID:   agentID,
+					CommandID: cmd.CommandID,
+					Reason:    "kill_process_denied",
+					Success:   false,
+					Error:     err.Error(),
+					Timestamp: time.Now().UTC(),
+				})
+			}
+			return
+		}
+		log.Printf("SUCCESS: kill_process sent %s to %d PID(s) for process=%q (skipped_protected=%d)\n",
+			outcome.Signal, len(outcome.KilledPIDs), outcome.ProcessName, outcome.SkippedPIDs)
+		if fuseMgr != nil {
+			fuseMgr.EmitAck(protocol.RollbackAck{
+				Type:           protocol.FrameRollbackAck,
+				AgentID:        agentID,
+				CommandID:      cmd.CommandID,
+				Reason:         fmt.Sprintf("kill_process_completed:process=%s,signal=%s,killed=%d", outcome.ProcessName, outcome.Signal, len(outcome.KilledPIDs)),
+				ClearedActions: []string{protocol.ActionKillProcess},
+				Success:        true,
+				Timestamp:      time.Now().UTC(),
+			})
+		}
+
+	case protocol.ActionInjectTCPFault:
+		mgr := getL7Manager()
+		if mgr == nil {
+			log.Println("inject_tcp_fault failed: L7 fault manager unavailable")
+			return
+		}
+		if err := mgr.ApplyTCPFault(cmd.TargetIP, cmd.TargetPort, cmd.TCPMode, c2ControlHost, c2ControlPort); err != nil {
+			log.Printf("inject_tcp_fault rejected: %v\n", err)
+			return
+		}
+		armFault(fuseMgr, cmd)
+		mode := cmd.TCPMode
+		if strings.TrimSpace(mode) == "" {
+			mode = "drop"
+		}
+		log.Printf("SUCCESS: Port-scoped TCP fault applied (target_ip=%q, port=%d, mode=%s)!\n", cmd.TargetIP, cmd.TargetPort, mode)
+
+	case protocol.ActionClearTCPFault:
+		if mgr := getL7Manager(); mgr != nil {
+			if err := mgr.ClearTCPFaults(); err != nil {
+				log.Printf("clear_tcp_fault warning: %v\n", err)
+			}
+		}
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionInjectTCPFault)
+		}
+		log.Println("SUCCESS: Port-scoped TCP fault rules removed!")
 
 	case "set_target":
 		if cmd.TargetIP != "" {
@@ -616,7 +722,9 @@ func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string
 	case "inject_dns_failure":
 		clearDNS()
 		ensureC2ControlPlanePreserved()
-		if cmd.DNSMode == "delay" {
+		dnsMode := strings.ToLower(strings.TrimSpace(cmd.DNSMode))
+		switch dnsMode {
+		case "delay":
 			delay := cmd.DNSDelayMs
 			if delay <= 0 {
 				delay = 2000
@@ -624,10 +732,29 @@ func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string
 			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 			exec.Command("sh", "-c", fmt.Sprintf("IFACE=$(ip route show default | awk '{print $5}' | head -n1); [ -n \"$IFACE\" ] && tc qdisc add dev $IFACE root handle 1: prio && tc qdisc add dev $IFACE parent 1:3 netem delay %dms && tc filter add dev $IFACE protocol ip parent 1:0 prio 3 u32 match ip dport 53 0xffff flowid 1:3", delay)).Run()
 			log.Printf("SUCCESS: DNS query delay (%dms) injected on port 53!\n", delay)
-		} else {
-			exec.Command("sh", "-c", "iptables -A OUTPUT -p udp --dport 53 -j DROP").Run()
-			exec.Command("sh", "-c", "iptables -A OUTPUT -p tcp --dport 53 -j DROP").Run()
-			log.Println("SUCCESS: DNS resolution blocked (UDP/TCP port 53 dropped)!")
+		case "nxdomain":
+			mgr := getL7Manager()
+			if mgr == nil {
+				log.Println("inject_dns_failure (nxdomain) failed: L7 fault manager unavailable")
+				return
+			}
+			port, err := mgr.StartDNSNXDomain(cmd.DNSTargetDomain, c2ControlHost)
+			if err != nil {
+				log.Printf("inject_dns_failure (nxdomain) failed: %v\n", err)
+				return
+			}
+			log.Printf("SUCCESS: DNS NXDOMAIN responder active on 127.0.0.1:%d (domain=%q)!\n", port, cmd.DNSTargetDomain)
+		default:
+			mgr := getL7Manager()
+			if mgr != nil {
+				if err := mgr.ApplyDNSTimeout(); err != nil {
+					log.Printf("inject_dns_failure (timeout) warning: %v\n", err)
+				}
+			} else {
+				exec.Command("sh", "-c", "iptables -A OUTPUT -p udp --dport 53 -j DROP").Run()
+				exec.Command("sh", "-c", "iptables -A OUTPUT -p tcp --dport 53 -j DROP").Run()
+			}
+			log.Println("SUCCESS: DNS resolution blocked/timed out (UDP/TCP port 53 dropped)!")
 		}
 		armFault(fuseMgr, cmd)
 
@@ -893,6 +1020,10 @@ func loadConfig(filePath string) (*AgentConfig, error) {
 			cfg.AnonymizeLocalIP = parsed
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("ALLOWED_KILL_PROCESSES")); v != "" {
+		cfg.AllowedKillProcesses = parseTargetList(v)
+	}
+	cfg.AllowedKillProcesses = dedupeStrings(cfg.AllowedKillProcesses)
 
 	if cfg.AgentName == "" {
 		cfg.AgentName = "active-node-1"
@@ -1126,6 +1257,7 @@ func main() {
 	setCurrentProbeConfig(cfg.ProbeType, cfg.ProbePort)
 	setConfiguredTargets(cfg.Targets)
 	setCurrentTarget(cfg.Targets[0])
+	setAllowedKillProcesses(cfg.AllowedKillProcesses)
 
 	session := &wsSession{}
 	allowUnbounded := parseBoolEnv("ALLOW_UNBOUNDED_FAULTS")
@@ -1162,6 +1294,12 @@ func main() {
 	})
 	fuseMgr.RegisterCleanup("host_stress", stressMgr.StopAll)
 	fuseMgr.RegisterCleanup("host_disk", dm.CleanupAll)
+	fuseMgr.RegisterCleanup("network_l7", func() error {
+		if mgr := getL7Manager(); mgr != nil {
+			return mgr.ClearAllL7Faults()
+		}
+		return nil
+	})
 
 	// Startup orphan cleanup before dialing C2: preserve C2 control-plane rules and purge leftover faults.
 	log.Printf("[%s] Running startup orphan-rule cleanup...", agentID)

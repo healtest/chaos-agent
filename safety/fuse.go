@@ -375,6 +375,23 @@ func (m *SafetyFuseManager) rollback(reason, commandID string, force bool, expec
 	return true
 }
 
+// EmitAck sends a RollbackAck / command status frame via the active C2 session,
+// queuing it automatically if the agent is temporarily disconnected.
+func (m *SafetyFuseManager) EmitAck(ack protocol.RollbackAck) {
+	if ack.Type == "" {
+		ack.Type = protocol.FrameRollbackAck
+	}
+	if ack.AgentID == "" {
+		m.mu.Lock()
+		ack.AgentID = m.agentID
+		m.mu.Unlock()
+	}
+	if ack.Timestamp.IsZero() {
+		ack.Timestamp = time.Now().UTC()
+	}
+	m.emitAck(ack)
+}
+
 func (m *SafetyFuseManager) emitAck(ack protocol.RollbackAck) {
 	m.mu.Lock()
 	sender := m.sendAck

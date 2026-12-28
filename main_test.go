@@ -15,8 +15,10 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/HealTest/chaos-agent/host"
+	"github.com/HealTest/chaos-agent/network"
 	"github.com/HealTest/chaos-agent/pkg/protocol"
 	"github.com/HealTest/chaos-agent/safety"
+	"syscall"
 )
 
 func TestLoadConfigEnvOverridesYAML(t *testing.T) {
@@ -50,6 +52,7 @@ anonymize_local_ip: false
 	t.Setenv("PROBE_TYPE", "tcp")
 	t.Setenv("PROBE_PORT", "443")
 	t.Setenv("ANONYMIZE_LOCAL_IP", "true")
+	t.Setenv("ALLOWED_KILL_PROCESSES", "demo-app, worker-1 , demo-app")
 
 	cfg, err := loadConfig(cfgFile)
 	if err != nil {
@@ -79,6 +82,9 @@ anonymize_local_ip: false
 	}
 	if !cfg.AnonymizeLocalIP {
 		t.Fatal("expected ANONYMIZE_LOCAL_IP=true to override YAML false")
+	}
+	if len(cfg.AllowedKillProcesses) != 2 || cfg.AllowedKillProcesses[0] != "demo-app" || cfg.AllowedKillProcesses[1] != "worker-1" {
+		t.Fatalf("expected ALLOWED_KILL_PROCESSES [demo-app worker-1], got %v", cfg.AllowedKillProcesses)
 	}
 }
 
@@ -553,5 +559,158 @@ func TestHostStressAndDisk_ExecuteChaosAndSafetyFuse(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected 0 leftover temp files after explicit disk clears, found %d", len(entries))
+	}
+}
+
+type testProcessLister struct {
+	procs []host.ProcessInfo
+}
+
+func (l testProcessLister) List() ([]host.ProcessInfo, error) {
+	return l.procs, nil
+}
+
+func TestKillProcessAndL7Faults_ExecuteChaosWiring(t *testing.T) {
+	prevAllow := getAllowedKillProcesses()
+	prevLister := processLister
+	prevSignaler := processSignaler
+	prevL7 := getL7Manager()
+	prevC2Host := c2ControlHost
+	prevC2Port := c2ControlPort
+
+	t.Cleanup(func() {
+		setAllowedKillProcesses(prevAllow)
+		hostMgrMu.Lock()
+		processLister = prevLister
+		processSignaler = prevSignaler
+		hostMgrMu.Unlock()
+		setL7Manager(prevL7)
+		c2ControlHost = prevC2Host
+		c2ControlPort = prevC2Port
+	})
+
+	var killedPIDs []int
+	hostMgrMu.Lock()
+	processLister = testProcessLister{
+		procs: []host.ProcessInfo{
+			{PID: 1, Comm: "demo-app", CmdlineBase: "demo-app"},
+			{PID: 9001, Comm: "demo-app", CmdlineBase: "demo-app"},
+		},
+	}
+	processSignaler = func(pid int, sig syscall.Signal) error {
+		if sig == syscall.SIGTERM {
+			killedPIDs = append(killedPIDs, pid)
+		}
+		return nil
+	}
+	hostMgrMu.Unlock()
+
+	var acks []protocol.RollbackAck
+	fuseMgr := safety.NewSafetyFuseManager(safety.Config{
+		AgentID:     "edge-l7-test",
+		DefaultFuse: 10 * time.Second,
+		SendAck: func(ack protocol.RollbackAck) error {
+			acks = append(acks, ack)
+			return nil
+		},
+	})
+
+	// 1. Fail-closed when ALLOWED_KILL_PROCESSES is empty.
+	setAllowedKillProcesses(nil)
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID:   "kill-denied",
+		Action:      protocol.ActionKillProcess,
+		ProcessName: "demo-app",
+		Signal:      "SIGTERM",
+	}, "edge-l7-test", fuseMgr)
+	if len(killedPIDs) != 0 {
+		t.Fatalf("expected 0 signals when allowlist empty, got %v", killedPIDs)
+	}
+	if len(acks) != 1 || acks[0].Success || acks[0].Reason != "kill_process_denied" {
+		t.Fatalf("expected denied status ack, got %+v", acks)
+	}
+
+	// 2. Allowlisted process receives SIGTERM and emits success ack.
+	setAllowedKillProcesses([]string{"demo-app"})
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID:   "kill-ok",
+		Action:      protocol.ActionKillProcess,
+		ProcessName: "demo-app",
+		Signal:      "SIGTERM",
+	}, "edge-l7-test", fuseMgr)
+	if len(killedPIDs) != 1 || killedPIDs[0] != 9001 {
+		t.Fatalf("expected only PID 9001 to be signaled, got %v", killedPIDs)
+	}
+	if len(acks) != 2 || !acks[1].Success {
+		t.Fatalf("expected success status ack, got %+v", acks)
+	}
+
+	// 3. L7 TCP fault & DNS NXDOMAIN wire cleanly into SafetyFuseManager with mock iptables runner.
+	var mockRules []string
+	mockRunner := func(name string, args ...string) ([]byte, error) {
+		if name == "iptables" && len(args) >= 2 && args[0] == "-A" {
+			mockRules = append(mockRules, strings.Join(args, " "))
+		}
+		if name == "iptables" && len(args) >= 2 && args[0] == "-S" {
+			return []byte(strings.Join(mockRules, "\n")), nil
+		}
+		if name == "iptables" && len(args) >= 2 && args[0] == "-D" {
+			mockRules = nil
+		}
+		return nil, nil
+	}
+	mgr := network.NewL7FaultManagerWithRunner(mockRunner, nil, nil)
+	setL7Manager(mgr)
+	fuseMgr.RegisterCleanup("network_l7", mgr.ClearAllL7Faults)
+
+	c2ControlHost = "10.10.10.1"
+	c2ControlPort = 8080
+
+	// C2 host:port must be rejected without arming fuse.
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID:  "tcp-c2-blocked",
+		Action:     protocol.ActionInjectTCPFault,
+		TargetIP:   "10.10.10.1",
+		TargetPort: 8080,
+		TCPMode:    "reset",
+	}, "edge-l7-test", fuseMgr)
+	if fuseMgr.HasActiveFaults() {
+		t.Fatal("rejected C2 TCP fault must not arm SafetyFuseManager")
+	}
+
+	// Valid Postgres 5432 TCP reset arms fuse and clears cleanly.
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID:   "tcp-pg",
+		Action:      protocol.ActionInjectTCPFault,
+		TargetIP:    "10.10.10.254",
+		TargetPort:  5432,
+		TCPMode:     "reset",
+		DurationSec: 10,
+	}, "edge-l7-test", fuseMgr)
+	if !fuseMgr.HasActiveFaults() {
+		t.Fatal("expected valid inject_tcp_fault to arm SafetyFuseManager")
+	}
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID: "tcp-pg-clear",
+		Action:    protocol.ActionClearTCPFault,
+	}, "edge-l7-test", fuseMgr)
+	if fuseMgr.HasActiveFaults() {
+		t.Fatalf("expected clear_tcp_fault to clear fuse, remaining=%v", fuseMgr.ActiveActions())
+	}
+
+	// DNS NXDOMAIN arms fuse and stops listener cleanly on rollback.
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID:       "dns-nxd",
+		Action:          "inject_dns_failure",
+		DNSMode:         "nxdomain",
+		DNSTargetDomain: "api.example.com",
+		DurationSec:     10,
+	}, "edge-l7-test", fuseMgr)
+	if mgr.DNSListenPort() == 0 || !fuseMgr.HasActiveFaults() {
+		t.Fatalf("expected active DNS NXDOMAIN responder and armed fuse, port=%d", mgr.DNSListenPort())
+	}
+	fuseMgr.RollbackAll(safety.ReasonFuseExpired)
+	if mgr.DNSListenPort() != 0 || fuseMgr.HasActiveFaults() {
+		t.Fatalf("expected DNS NXDOMAIN listener stopped on rollback, port=%d", mgr.DNSListenPort())
 	}
 }
