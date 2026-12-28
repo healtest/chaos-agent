@@ -2,15 +2,17 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-`HealTest/chaos-agent` is the open-source (Apache 2.0) Linux edge chaos engineering daemon and shared Go wire-protocol module (`pkg/protocol`) for **HealTest**. It connects outbound to a HealTest control plane over WebSocket, executes bounded network and BGP fault injections, and streams multi-protocol synthetic probe and peer-to-peer mesh telemetry.
+`HealTest/chaos-agent` is the open-source (Apache 2.0) Linux edge chaos engineering daemon and shared Go wire-protocol module (`pkg/protocol`) for **HealTest**. It connects outbound to a HealTest control plane over encrypted WebSocket (`wss://`), executes bounded network and BGP fault injections protected by an autonomous safety fuse, and streams multi-protocol synthetic probe and peer-to-peer mesh telemetry.
 
 ## Architecture Overview
 
-- **Outbound-Only Control Channel:** The agent initiates a persistent outbound WebSocket connection (`wss://` recommended in production) using Bearer / `X-API-Key` authentication—no inbound ports are opened on the monitored host.
+- **Outbound-Only Encrypted Control Channel:** Initiates a persistent outbound `wss://` WebSocket connection using Bearer / `X-API-Key` authentication—no inbound ports are opened on the monitored host. Plaintext `ws://` is **rejected by default** unless explicitly enabled via `ALLOW_INSECURE_WS=true` or `--allow-insecure-ws` for local lab testing.
+- **Resilient Reconnects:** Uses capped exponential backoff (`1s` → `2s` → `4s` → `8s` → `16s` → `30s` max) with `±20%` jitter, resetting immediately to `1s` once a WebSocket handshake succeeds.
+- **Autonomous Safety Fuse (`safety/fuse.go`):** Enforces an agent-side dead-man's switch (default `15s`), C2-disconnect auto-rollback, startup orphan-rule cleanup, and graceful `SIGTERM`/`SIGINT` rollback so dropped links or crashes cannot strand a host with active faults.
 - **Multi-Protocol Synthetic Probes (`network/probes.go`):** Concurrent `icmp`, `tcp`, `http`/`https` (with DNS/TCP/TLS timing breakdown), and `dns` probes plus hop-by-hop path tracing (`TracePath`).
 - **Mesh Peer Probing (`mesh/prober.go`):** Pairwise latency, packet loss, and jitter probing across connected agents on `mesh_update` broadcasts.
 - **FRRouting BGP Control (`network/bgp.go`):** BGP neighbor shutdown, restoration, flapping, and FIB convergence benchmarking via CLI-only `vtysh` subprocess calls.
-- **TLS & Edge Privacy:** Supports custom CA bundles via `CA_CERT_PATH` and edge-level IP anonymization via `ANONYMIZE_LOCAL_IP=true`.
+- **TLS & Edge Privacy:** Runtime container images ship with Debian `ca-certificates` (`/etc/ssl/certs/ca-certificates.crt`) for out-of-the-box `wss://` verification, optional custom CA merging via `CA_CERT_PATH` (TLS 1.2+ minimum), and edge-level IP anonymization via `ANONYMIZE_LOCAL_IP=true`.
 
 ## Privileges & Safety Guardrails
 
@@ -20,10 +22,13 @@
 - **`CAP_NET_RAW`:** Required for raw ICMP probes (`ping`) and traceroute probes.
 - **`--privileged` (optional):** Only needed if your container runtime blocks `tc`/`iptables` or when orchestrating containerized BGP routers via Docker. Prefer minimal capabilities (`--cap-add=NET_ADMIN --cap-add=NET_RAW`) whenever possible.
 
-### Safety Fuse & C2 Control-Plane Preservation
+### Autonomous Safety Fuse, Orphan Cleanup & Graceful Shutdown
 
-- **15-Second Safety Fuse Model:** Fault experiments are designed to run with a bounded 15-second default safety fuse and automatic rollback so transient control-plane failures or operator errors never leave hosts degraded indefinitely.
-- **C2 Management-Plane Self-Preservation (`ensureC2ControlPlanePreserved`):** Before installing `iptables` traffic-drop rules (`drop_all_traffic`), the agent inserts an `iptables -I OUTPUT 1 -d <c2Host> -p tcp --dport <c2Port> -j ACCEPT` rule protecting the active control-plane WebSocket connection so remote rollback commands can always reach the node.
+- **Default Dead-Man's Switch (`DEFAULT_SAFETY_FUSE_SEC`, default `15`):** Every destructive fault arms or resets an autonomous rollback timer (`cmd.DurationSec`, falling back to `DEFAULT_SAFETY_FUSE_SEC`). Setting `DEFAULT_SAFETY_FUSE_SEC=0` fails closed to `15s` unless `ALLOW_UNBOUNDED_FAULTS=true` is explicitly configured.
+- **C2 Disconnect Auto-Rollback (`DISCONNECT_ROLLBACK_SEC`, default `15`):** If the WebSocket connection to C2 drops while any fault is active, the agent rolls back all active faults within `DISCONNECT_ROLLBACK_SEC` (or sooner if the remaining fault fuse is shorter) and queues a `RollbackAck` (`reason: "c2_disconnected"`) to flush on reconnect.
+- **Startup Orphan-Rule Cleanup:** Before dialing C2, the agent runs `ensureC2ControlPlanePreserved()` followed by full fault cleanup so leftover `tc`/`iptables`/FRR rules from a prior `SIGKILL` or OOM crash are purged automatically (`reason: "startup_orphan_cleanup"`).
+- **Graceful `SIGTERM` / `SIGINT` Shutdown:** On receiving `SIGTERM` or `SIGINT`, the agent cancels probing, immediately rolls back all active faults (`reason: "signal_shutdown"`), sends a normal WebSocket close frame (`CloseNormalClosure`) within a 2-second deadline, and exits `0`.
+- **C2 Management-Plane Self-Preservation (`ensureC2ControlPlanePreserved`):** Before any `iptables`-mutating fault (`drop_all_traffic`, `packet_loss`, `inject_dns_failure`), the agent ensures `iptables -I OUTPUT 1 -d <c2Host> -p tcp --dport <c2Port> -j ACCEPT` is present so remote rollback commands can always reach the node.
 
 ## Shared Wire Protocol (`pkg/protocol`)
 
@@ -37,7 +42,65 @@ import "github.com/HealTest/chaos-agent/pkg/protocol"
 - **Version Negotiation:** `protocol.ValidateProtocolVersion(version)` accepts `""` (legacy v0 compatibility) and any major-version `"1.x"` string, rejecting malformed strings or incompatible major versions (e.g., `"0.9"`, `"2.0"`).
 - **Canonical Wire Types:** `AgentHello` (alias `RegistrationMessage`), `FaultCommand` (alias `ChaosCommand`), `TelemetryFrame`, `ProbeResult`, `PathHop`, `RollbackAck`, `MeshPeer`, `MeshUpdateMessage`, `MeshProbeResult`, and `MeshTelemetryMessage`.
 
-## Quickstart
+## Configuration & Environment Precedence
+
+Container images bake sensible defaults into `/app/config.yaml` (`8.8.8.8`, `8.8.4.4`, `9.9.9.9`, `probe_type: icmp`), so no external bind mounts are required. Configuration precedence is:
+
+1. **CLI flags** (`--config <path>`, `--allow-insecure-ws`)
+2. **Environment variables** (explicitly override baked or mounted YAML values)
+3. **YAML config file** (`CONFIG_PATH`, `./config.yaml`, or `/app/config.yaml`)
+4. **Built-in defaults**
+
+| Variable / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `C2_URL` | `wss://127.0.0.1:8080/ws/agent` | Control-plane WebSocket URL (`wss://` required unless `ALLOW_INSECURE_WS=true`) |
+| `C2_API_KEY` / `HEALTEST_API_KEY` | *(required)* | Control-plane Bearer / `X-API-Key` token (agent fails fast if unset) |
+| `ALLOW_INSECURE_WS` / `--allow-insecure-ws` | `false` | Opt in to plaintext `ws://` for local/sandbox labs only |
+| `CONFIG_PATH` / `--config` | `./config.yaml` or `/app/config.yaml` | Optional YAML config file path |
+| `AGENT_NAME` | `active-node-1` | Overrides YAML `agent_name` |
+| `TARGET_IP` | `8.8.8.8` | Promotes/sets the primary probe target (overrides YAML primary target) |
+| `TARGETS` | *(YAML list)* | Comma-separated target list replacing YAML `targets` |
+| `PROBE_TYPE` / `PROBE_PORT` | `icmp` / `0` | Overrides YAML `probe_type` (`icmp`, `tcp`, `http`, `https`, `dns`) and `probe_port` |
+| `BGP_ASN` / `BGP_PEER` | `65001` / `10.10.10.12` | Overrides FRRouting BGP ASN and peer IP |
+| `AGENT_IP` / `AGENT_REGION` | `127.0.0.1` / `local-node` | Overrides reported agent IP and region metadata |
+| `CA_CERT_PATH` | *(unset)* | Optional PEM CA bundle merged into the system TLS root pool (TLS 1.2+) |
+| `ANONYMIZE_LOCAL_IP` | `false` | Set `true` to omit local IP from registration frames |
+| `DEFAULT_SAFETY_FUSE_SEC` | `15` | Default autonomous rollback window in seconds |
+| `DISCONNECT_ROLLBACK_SEC` | `15` | Max wait before auto-rollback after C2 disconnect during an active fault |
+| `ALLOW_UNBOUNDED_FAULTS` | `false` | Must be `true` (with `DEFAULT_SAFETY_FUSE_SEC=0`) to allow unbounded `duration_sec: 0` faults |
+
+## Pre-Built Multi-Arch GHCR Container Images
+
+Multi-architecture images (`linux/amd64` and `linux/arm64`, including Raspberry Pi 5) are built and published via `.github/workflows/release.yml` to **`ghcr.io/healtest/chaos-agent`**:
+
+| Tag Pattern | Description |
+| :--- | :--- |
+| `latest` | Latest verified commit on the default branch (`main`) |
+| `vX.Y.Z` / `X.Y.Z` | Immutable semantic version release tag (e.g., `v0.1.0`, `0.1.0`) |
+| `X.Y` | Floating minor release tag (e.g., `0.1`) |
+| `sha-<short>` | Exact Git commit SHA tag for deterministic pinning |
+
+Inspect published multi-arch manifests:
+
+```bash
+docker buildx imagetools inspect ghcr.io/healtest/chaos-agent:latest
+```
+
+Run a remote agent with zero mounted config files:
+
+```bash
+docker run -d \
+  --cap-add=NET_ADMIN --cap-add=NET_RAW \
+  --network=host \
+  --restart=unless-stopped \
+  -e C2_URL="wss://<YOUR_C2_HOST>/ws/agent" \
+  -e HEALTEST_API_KEY="<YOUR_AGENT_API_KEY>" \
+  -e AGENT_NAME="edge-node-1" \
+  -e TARGET_IP="9.9.9.9" \
+  ghcr.io/healtest/chaos-agent:latest
+```
+
+## Quickstart (Local Development)
 
 ### Prerequisites
 
@@ -46,18 +109,9 @@ import "github.com/HealTest/chaos-agent/pkg/protocol"
 
 ### Configure
 
-Copy `.env.example` to `.env` and adjust `config.yaml` as needed:
-
 ```bash
 cp .env.example .env
 ```
-
-Key environment variables:
-- `C2_URL` — WebSocket endpoint (use `wss://<host>:8080/ws/agent` across untrusted networks)
-- `C2_API_KEY` — Control-plane authentication key
-- `AGENT_NAME` / `TARGET_IP` — Fallback identity and primary probe target
-- `CA_CERT_PATH` — Optional PEM path for custom TLS root CAs
-- `ANONYMIZE_LOCAL_IP` — Set `true` to omit local IP from registration frames
 
 ### Build & Test
 
@@ -70,10 +124,12 @@ bash tests/protocol_test.sh
 
 `tests/protocol_test.sh` runs safely as a non-root user (dry-run syntax checks plus `pkg/protocol` race tests) and executes live `tc`/`iptables` checks with clean teardown when run as `root`.
 
-### Container Build
+### Local Container Build & Verification
 
 ```bash
-docker build -t healtest/chaos-agent:local .
+docker build -t chaos-agent-local .
+docker run --rm --entrypoint test chaos-agent-local -f /etc/ssl/certs/ca-certificates.crt
+docker run --rm --entrypoint test chaos-agent-local -f /app/config.yaml
 ```
 
 ## Governance & Legal

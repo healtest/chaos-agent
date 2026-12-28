@@ -2,22 +2,22 @@
 
 `HealTest/chaos-agent` is the open-edge (Apache 2.0) Linux chaos engineering daemon and shared Go wire-protocol module (`pkg/protocol`) for **HealTest**. It establishes an outbound-only WebSocket (`wss://`) connection to the proprietary `HealTest/core` C2 control plane, executes bounded network/BGP/host/L7 faults with an autonomous safety fuse, and streams multi-protocol synthetic probe and mesh telemetry.
 
-*(Phase 2 extraction target: source moves here from `core/chaos-agent/` via `US-P2-07`–`US-P2-11`, followed by assertions `US-P2-22`, host/L7 faults `US-P2-25`–`US-P2-28`, and optional Kubernetes mode `US-P2-37`–`US-P2-38`.)*
+*(Phase 2 foundation complete: `pkg/protocol`, baked config & `wss://` hardening, `safety/fuse.go` dead-man's switch, and multi-arch GHCR `ci.yml`/`release.yml` are implemented. Upcoming Phase 2 modules: assertions `US-P2-22`, host/L7 faults `US-P2-25`–`US-P2-28`, and optional Kubernetes mode `US-P2-37`–`US-P2-38`.)*
 
-## Directory Map (Target Phase 2 Layout)
+## Directory Map
 - `LICENSE` — Apache License 2.0 (preserve untouched).
 - `go.mod` / `go.sum` — Go 1.26.5 module (`github.com/HealTest/chaos-agent`; keep casing consistent with `c2-server/go.mod` and `GOPRIVATE`).
-- `main.go` — Agent entrypoint, config/env loader, `wss://` WebSocket client with exponential backoff + jitter, `SIGTERM`/`SIGINT` graceful shutdown, and command dispatch.
+- `main.go` / `main_test.go` — Agent entrypoint, env-over-YAML config loader (`--config`/`CONFIG_PATH`, `AGENT_NAME`, `TARGET_IP`, `TARGETS`, `BGP_ASN`, `BGP_PEER`, `AGENT_IP`, `AGENT_REGION`, `PROBE_TYPE`, `PROBE_PORT`, `ANONYMIZE_LOCAL_IP`), fail-closed `wss://` & API key validation (`--allow-insecure-ws` / `ALLOW_INSECURE_WS`, `C2_API_KEY` / `HEALTEST_API_KEY`), capped exponential backoff (`1s` → `30s` with `±20%` jitter), startup orphan cleanup, `SIGTERM`/`SIGINT` graceful shutdown, thread-safe `wsSession`, and command dispatch.
 - `config.yaml` — Sensible baked-in container defaults (`8.8.8.8`, `8.8.4.4`, `9.9.9.9`, `probe_type: icmp`), overridable via environment variables so Compose stacks never require host bind mounts.
-- `Dockerfile` — Multi-arch (`linux/amd64`, `linux/arm64`) multi-stage build (`mirror.gcr.io/library/golang:bookworm AS builder` → `mirror.gcr.io/library/debian:bookworm-slim` with `ca-certificates`, `iputils-ping`, `iptables`, `iproute2`, `docker.io`).
-- `pkg/protocol/` — Canonical shared WebSocket/JSON wire contract (`AgentHello`, `FaultCommand`, `TelemetryFrame`, `ProbeResult`, `PathHop`, `RollbackAck`, `AssertionSpec`/`AssertionFrame`, mesh & K8s structs) imported by both `chaos-agent` and `HealTest/core` (`c2-server`).
-- `network/` — Concurrent multi-protocol synthetic probes (`icmp`/`tcp`/`http`/`dns`), `TracePath` hop tracer, FRRouting `vtysh` BGP management (`bgp.go`), and L7 DNS (`nxdomain`/`timeout`/`delay`) + port-scoped TCP drop/reset (`l7_faults.go`).
+- `Dockerfile` — Multi-arch (`linux/amd64`, `linux/arm64`) multi-stage build (`mirror.gcr.io/library/golang:bookworm AS builder` with `-ldflags="-s -w"` → `mirror.gcr.io/library/debian:bookworm-slim` with `ca-certificates`, `iputils-ping`, `iptables`, `iproute2`, `docker.io` and baked `/app/config.yaml`).
+- `pkg/protocol/` — Canonical shared WebSocket/JSON wire contract (`AgentHello`, `FaultCommand`, `TelemetryFrame`, `ProbeResult`, `PathHop`, `RollbackAck`, mesh structs, `ValidateProtocolVersion`) imported by both `chaos-agent` and the HealTest C2 control plane.
+- `network/` — Concurrent multi-protocol synthetic probes (`icmp`/`tcp`/`http`/`dns`), `TracePath` hop tracer, and FRRouting `vtysh` BGP management (`bgp.go`). *(L7 faults planned in `l7_faults.go`.)*
 - `mesh/` — Pairwise peer-to-peer latency, packet loss, and jitter probing across connected agents.
-- `safety/` — Autonomous agent-side dead-man's switch safety fuse (15s default), C2-disconnect auto-rollback, and startup/shutdown orphan-rule cleanup registry.
-- `host/` — Pure-Go CPU stress, capped memory pressure, disk I/O + safe temp disk fill (`/tmp/healtest-chaos-fill/`), and allowlisted process termination.
+- `safety/` — `SafetyFuseManager` (`fuse.go`, `fuse_test.go`): autonomous agent-side dead-man's switch (`DEFAULT_SAFETY_FUSE_SEC`, default `15s`), C2-disconnect auto-rollback (`DISCONNECT_ROLLBACK_SEC`, default `15s`), extensible cleanup hook registry, `RollbackAck` queuing/delivery, and startup/shutdown rollback coordination.
+- `host/` *(Planned, `US-P2-25`–`US-P2-27`)* — Pure-Go CPU stress, capped memory pressure, disk I/O + safe temp disk fill (`/tmp/healtest-chaos-fill/`), and allowlisted process termination.
 - `k8s/` & `deploy/helm/healtest-agent/` *(Optional Phase 2.5, P2)* — Opt-in Kubernetes mode (`AGENT_MODE=kubernetes`) and least-privilege DaemonSet Helm chart.
 - `tests/protocol_test.sh` — Dry-run (non-root) and live kernel (root) verification suite for `tc`, `iptables`, and `pkg/protocol`.
-- `.github/workflows/` — `ci.yml` (vet, `-race` tests, protocol checks, local Docker build, Helm lint) and `release.yml` (multi-arch `amd64`/`arm64` GHCR push to `ghcr.io/healtest/chaos-agent` + semver `v*` tags + GHCR cleanup).
+- `.github/workflows/` — `ci.yml` (`gofmt`, `go vet`, `-race` tests, `protocol_test.sh`, local Docker build + `/etc/ssl/certs/ca-certificates.crt` & `/app/config.yaml` checks) and `release.yml` (test-gated multi-arch `amd64`/`arm64` GHCR push to `ghcr.io/healtest/chaos-agent` with `vX.Y.Z`/`X.Y.Z`/`X.Y`/`latest`/`sha-*` tags + guarded GHCR cleanup).
 
 ## Setup, Build & Verification Commands
 - Build & race test: `go vet ./... && go build ./... && CGO_ENABLED=1 go test -race ./...`
