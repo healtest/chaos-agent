@@ -26,6 +26,7 @@ import (
 	"github.com/gorilla/websocket"
 	"gopkg.in/yaml.v3"
 
+	"github.com/HealTest/chaos-agent/host"
 	"github.com/HealTest/chaos-agent/mesh"
 	"github.com/HealTest/chaos-agent/network"
 	"github.com/HealTest/chaos-agent/pkg/protocol"
@@ -77,8 +78,36 @@ var (
 	assertionMutex         sync.RWMutex
 	activeExecutionID      = ""
 	activeAssertions       []protocol.AssertionSpec
+	stressMgr              = host.NewStressManager()
+	hostMgrMu              sync.RWMutex
+	diskMgr                *host.DiskManager
 	immediateTelemetryChan = make(chan protocol.TelemetryFrame, 20)
 )
+
+func setDiskManager(dm *host.DiskManager) {
+	hostMgrMu.Lock()
+	diskMgr = dm
+	hostMgrMu.Unlock()
+}
+
+func getDiskManager() (*host.DiskManager, error) {
+	hostMgrMu.RLock()
+	dm := diskMgr
+	hostMgrMu.RUnlock()
+	if dm != nil {
+		return dm, nil
+	}
+	hostMgrMu.Lock()
+	defer hostMgrMu.Unlock()
+	if diskMgr == nil {
+		dm, err := host.NewDiskManager(getEnv("CHAOS_DISK_DIR", host.DefaultDiskWorkDir))
+		if err != nil {
+			return nil, err
+		}
+		diskMgr = dm
+	}
+	return diskMgr, nil
+}
 
 // wsSession serializes all WebSocket writes and graceful close frames across goroutines.
 type wsSession struct {
@@ -317,6 +346,15 @@ func clearChaos() {
 	clearLatency()
 	clearDNS()
 	clearActiveAssertions()
+	if stressMgr != nil {
+		_ = stressMgr.StopAll()
+	}
+	hostMgrMu.RLock()
+	dm := diskMgr
+	hostMgrMu.RUnlock()
+	if dm != nil {
+		_ = dm.CleanupAll()
+	}
 	network.RestoreBGPNeighbor(bgpASN, bgpPeer)
 	bgpMutex.Lock()
 	bgpPeerDropped = false
@@ -347,6 +385,84 @@ func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string
 	case protocol.ActionClearAssertions:
 		clearActiveAssertions()
 		log.Println("SUCCESS: Active steady-state assertions cleared!")
+
+	case protocol.ActionStressCPU:
+		workers, loadPct := stressMgr.StartCPU(cmd.CPUWorkers, cmd.CPULoadPct)
+		armFault(fuseMgr, cmd)
+		log.Printf("SUCCESS: CPU stress started (workers=%d, load_pct=%d%%)\n", workers, loadPct)
+
+	case protocol.ActionClearStressCPU:
+		stressMgr.StopCPU()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionStressCPU)
+		}
+		log.Println("SUCCESS: CPU stress stopped!")
+
+	case protocol.ActionStressMemory:
+		targetBytes, err := stressMgr.StartMemory(cmd.MemoryMB, cmd.MemoryPct)
+		if err != nil {
+			log.Printf("stress_memory rejected: %v\n", err)
+			return
+		}
+		armFault(fuseMgr, cmd)
+		log.Printf("SUCCESS: Memory stress started (target=%.1f MB, max_cap=%d%%)\n", float64(targetBytes)/(1024*1024), host.MaxMemoryCapPct)
+
+	case protocol.ActionClearStressMemory:
+		stressMgr.StopMemory()
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionStressMemory)
+		}
+		log.Println("SUCCESS: Memory stress stopped and freed!")
+
+	case protocol.ActionStressDiskIO:
+		dm, err := getDiskManager()
+		if err != nil {
+			log.Printf("stress_disk_io rejected: %v\n", err)
+			return
+		}
+		workers, blockKB, err := dm.StartDiskIO(cmd.DiskIOWorkers, cmd.DiskIOBlockKB)
+		if err != nil {
+			log.Printf("stress_disk_io failed: %v\n", err)
+			return
+		}
+		armFault(fuseMgr, cmd)
+		log.Printf("SUCCESS: Disk I/O stress started (workers=%d, block_kb=%d, dir=%s)\n", workers, blockKB, dm.WorkDir())
+
+	case protocol.ActionClearDiskIO:
+		if dm, err := getDiskManager(); err == nil {
+			if stopErr := dm.StopDiskIO(); stopErr != nil {
+				log.Printf("clear_disk_io warning: %v\n", stopErr)
+			}
+		}
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionStressDiskIO)
+		}
+		log.Println("SUCCESS: Disk I/O stress stopped!")
+
+	case protocol.ActionFillDisk:
+		dm, err := getDiskManager()
+		if err != nil {
+			log.Printf("fill_disk rejected: %v\n", err)
+			return
+		}
+		targetBytes, err := dm.StartDiskFill(cmd.DiskFillMB)
+		if err != nil {
+			log.Printf("fill_disk rejected: %v\n", err)
+			return
+		}
+		armFault(fuseMgr, cmd)
+		log.Printf("SUCCESS: Safe temp disk fill started (target=%.1f MB, dir=%s)\n", float64(targetBytes)/(1024*1024), dm.WorkDir())
+
+	case protocol.ActionClearDiskFill:
+		if dm, err := getDiskManager(); err == nil {
+			if stopErr := dm.StopDiskFill(); stopErr != nil {
+				log.Printf("clear_disk_fill warning: %v\n", stopErr)
+			}
+		}
+		if fuseMgr != nil {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionFillDisk)
+		}
+		log.Println("SUCCESS: Temp disk fill cleared!")
 
 	case "set_target":
 		if cmd.TargetIP != "" {
@@ -1016,6 +1132,13 @@ func main() {
 	defaultFuse := parseDurationSecEnv("DEFAULT_SAFETY_FUSE_SEC", 15, allowUnbounded)
 	disconnectRollback := parseDurationSecEnv("DISCONNECT_ROLLBACK_SEC", 15, false)
 
+	diskWorkDir := getEnv("CHAOS_DISK_DIR", host.DefaultDiskWorkDir)
+	dm, err := host.NewDiskManager(diskWorkDir)
+	if err != nil {
+		log.Fatalf("Fatal: invalid CHAOS_DISK_DIR %q: %v", diskWorkDir, err)
+	}
+	setDiskManager(dm)
+
 	fuseMgr := safety.NewSafetyFuseManager(safety.Config{
 		AgentID:            agentID,
 		DefaultFuse:        defaultFuse,
@@ -1037,6 +1160,8 @@ func main() {
 		clearChaos()
 		return nil
 	})
+	fuseMgr.RegisterCleanup("host_stress", stressMgr.StopAll)
+	fuseMgr.RegisterCleanup("host_disk", dm.CleanupAll)
 
 	// Startup orphan cleanup before dialing C2: preserve C2 control-plane rules and purge leftover faults.
 	log.Printf("[%s] Running startup orphan-rule cleanup...", agentID)

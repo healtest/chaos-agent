@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/HealTest/chaos-agent/host"
 	"github.com/HealTest/chaos-agent/pkg/protocol"
 	"github.com/HealTest/chaos-agent/safety"
 )
@@ -405,5 +406,152 @@ func TestSteadyStateAssertions_StreamAndClearLifecycle(t *testing.T) {
 	fuseMgr.RollbackAll(safety.ReasonFuseExpired)
 	if execID, specs := getActiveAssertions(); execID != "" || len(specs) != 0 {
 		t.Fatalf("expected cleared assertions after safety-fuse rollback, got execID=%q len=%d", execID, len(specs))
+	}
+}
+
+func TestHostStressAndDisk_ExecuteChaosAndSafetyFuse(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "agent-disk-chaos")
+	dm, err := host.NewDiskManager(workDir)
+	if err != nil {
+		t.Fatalf("NewDiskManager: %v", err)
+	}
+	prevDM := diskMgr
+	setDiskManager(dm)
+	t.Cleanup(func() {
+		_ = stressMgr.StopAll()
+		_ = dm.CleanupAll()
+		setDiskManager(prevDM)
+	})
+
+	// Seed a crash orphan before startup cleanup.
+	if err := os.MkdirAll(workDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	staleFile := filepath.Join(workDir, "healtest-fill-stale.tmp")
+	if err := os.WriteFile(staleFile, []byte("orphan"), 0o600); err != nil {
+		t.Fatalf("seed stale file: %v", err)
+	}
+
+	fuseMgr := safety.NewSafetyFuseManager(safety.Config{
+		AgentID:     "edge-host-test",
+		DefaultFuse: 10 * time.Second,
+	})
+	fuseMgr.RegisterCleanup("host_stress", stressMgr.StopAll)
+	fuseMgr.RegisterCleanup("host_disk", dm.CleanupAll)
+
+	// Startup orphan cleanup must purge pre-existing healtest-fill-stale.tmp.
+	fuseMgr.RunStartupCleanup()
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected startup cleanup to delete %s, stat err=%v", staleFile, err)
+	}
+
+	ctx := context.Background()
+
+	// 1. CPU stress arm & explicit clear.
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:   "cmd-cpu",
+		Action:      protocol.ActionStressCPU,
+		CPUWorkers:  1,
+		CPULoadPct:  30,
+		DurationSec: 5,
+	}, "edge-host-test", fuseMgr)
+	if !fuseMgr.HasActiveFaults() {
+		t.Fatal("expected stress_cpu to arm SafetyFuseManager")
+	}
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID: "cmd-cpu-clear",
+		Action:    protocol.ActionClearStressCPU,
+	}, "edge-host-test", fuseMgr)
+	if fuseMgr.HasActiveFaults() {
+		t.Fatalf("expected clear_stress_cpu to clear fuse actions, got %v", fuseMgr.ActiveActions())
+	}
+
+	// 2. Invalid memory stress must be rejected without arming the safety fuse.
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID: "cmd-mem-bad",
+		Action:    protocol.ActionStressMemory,
+		MemoryMB:  0,
+		MemoryPct: 0,
+	}, "edge-host-test", fuseMgr)
+	if fuseMgr.HasActiveFaults() {
+		t.Fatal("rejected stress_memory must not arm SafetyFuseManager")
+	}
+
+	// 3. Valid memory stress + disk fill + disk I/O, rolled back together via SafetyFuseManager.
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:   "cmd-mem",
+		Action:      protocol.ActionStressMemory,
+		MemoryMB:    8,
+		DurationSec: 5,
+	}, "edge-host-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:   "cmd-fill",
+		Action:      protocol.ActionFillDisk,
+		DiskFillMB:  4,
+		DurationSec: 5,
+	}, "edge-host-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:     "cmd-io",
+		Action:        protocol.ActionStressDiskIO,
+		DiskIOWorkers: 1,
+		DiskIOBlockKB: 64,
+		DurationSec:   5,
+	}, "edge-host-test", fuseMgr)
+
+	// Wait briefly for allocation & writes to materialize.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if stressMgr.AllocatedMemoryBytes() > 0 && dm.FillWrittenBytes() > 0 && dm.IOSyncOps() > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if stressMgr.AllocatedMemoryBytes() == 0 {
+		t.Fatal("expected stress_memory to allocate bytes")
+	}
+	if dm.FillWrittenBytes() == 0 {
+		t.Fatal("expected fill_disk to write temp bytes")
+	}
+	if dm.IOSyncOps() == 0 {
+		t.Fatal("expected stress_disk_io to execute Sync()")
+	}
+
+	// Autonomous fuse expiry / rollback must stop all host chaos and delete 100% of temp files.
+	fuseMgr.RollbackAll(safety.ReasonFuseExpired)
+	if fuseMgr.HasActiveFaults() {
+		t.Fatalf("expected no active faults after rollback, got %v", fuseMgr.ActiveActions())
+	}
+	if stressMgr.AllocatedMemoryBytes() != 0 {
+		t.Fatalf("expected 0 allocated memory after rollback, got %d", stressMgr.AllocatedMemoryBytes())
+	}
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", workDir, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 leftover temp files after rollback, found %d", len(entries))
+	}
+
+	// 4. Explicit clear_stress_memory, clear_disk_fill, and clear_disk_io commands clear individually.
+	executeChaos(ctx, protocol.FaultCommand{CommandID: "cmd-mem-2", Action: protocol.ActionStressMemory, MemoryMB: 4, DurationSec: 5}, "edge-host-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{CommandID: "cmd-fill-2", Action: protocol.ActionFillDisk, DiskFillMB: 4, DurationSec: 5}, "edge-host-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{CommandID: "cmd-io-2", Action: protocol.ActionStressDiskIO, DiskIOWorkers: 1, DiskIOBlockKB: 64, DurationSec: 5}, "edge-host-test", fuseMgr)
+
+	executeChaos(ctx, protocol.FaultCommand{CommandID: "clr-mem-2", Action: protocol.ActionClearStressMemory}, "edge-host-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{CommandID: "clr-fill-2", Action: protocol.ActionClearDiskFill}, "edge-host-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{CommandID: "clr-io-2", Action: protocol.ActionClearDiskIO}, "edge-host-test", fuseMgr)
+
+	if fuseMgr.HasActiveFaults() {
+		t.Fatalf("expected all host faults cleared after explicit clear commands, remaining: %v", fuseMgr.ActiveActions())
+	}
+	if stressMgr.AllocatedMemoryBytes() != 0 {
+		t.Fatalf("expected 0 allocated memory after clear_stress_memory, got %d", stressMgr.AllocatedMemoryBytes())
+	}
+	entries, err = os.ReadDir(workDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", workDir, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 leftover temp files after explicit disk clears, found %d", len(entries))
 	}
 }
