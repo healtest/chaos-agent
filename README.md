@@ -12,6 +12,7 @@
 - **Multi-Protocol Synthetic Probes & Steady-State Assertions (`network/probes.go`):** Concurrent `icmp`, `tcp`, `http`/`https` (with DNS/TCP/TLS timing breakdown), and `dns` (capturing up to 16 resolved IP records) probes, hop-by-hop path tracing (`TracePath`), and deterministic steady-state assertion evaluation (`EvaluateAssertion`, `RunAssertionsConcurrently`).
 - **Mesh Peer Probing (`mesh/prober.go`):** Pairwise latency, packet loss, and jitter probing across connected agents on `mesh_update` broadcasts.
 - **FRRouting BGP Control (`network/bgp.go`):** BGP neighbor shutdown, restoration, flapping, and FIB convergence benchmarking via CLI-only `vtysh` subprocess calls.
+- **Pure-Go Host Resource Chaos (`host/stress.go`, `host/disk.go`):** Duty-cycled CPU burn (`stress_cpu`), cgroup/procfs-aware capped memory pressure (`stress_memory`), rolling-file disk I/O pressure (`stress_disk_io`), and headroom-guarded temporary disk fill (`fill_disk`)—all implemented in pure Go with zero external stress binaries (`stress-ng`) and wired directly into `SafetyFuseManager`.
 - **TLS & Edge Privacy:** Runtime container images ship with Debian `ca-certificates` (`/etc/ssl/certs/ca-certificates.crt`) for out-of-the-box `wss://` verification, optional custom CA merging via `CA_CERT_PATH` (TLS 1.2+ minimum), and edge-level IP anonymization via `ANONYMIZE_LOCAL_IP=true`.
 
 ## Privileges & Safety Guardrails
@@ -29,6 +30,13 @@
 - **Startup Orphan-Rule Cleanup:** Before dialing C2, the agent runs `ensureC2ControlPlanePreserved()` followed by full fault cleanup so leftover `tc`/`iptables`/FRR rules from a prior `SIGKILL` or OOM crash are purged automatically (`reason: "startup_orphan_cleanup"`).
 - **Graceful `SIGTERM` / `SIGINT` Shutdown:** On receiving `SIGTERM` or `SIGINT`, the agent cancels probing, immediately rolls back all active faults (`reason: "signal_shutdown"`), sends a normal WebSocket close frame (`CloseNormalClosure`) within a 2-second deadline, and exits `0`.
 - **C2 Management-Plane Self-Preservation (`ensureC2ControlPlanePreserved`):** Before any `iptables`-mutating fault (`drop_all_traffic`, `packet_loss`, `inject_dns_failure`), the agent ensures `iptables -I OUTPUT 1 -d <c2Host> -p tcp --dport <c2Port> -j ACCEPT` is present so remote rollback commands can always reach the node.
+
+### Host Resource Chaos Primitives & Hardcoded Safety Ceilings
+
+- **CPU Burn (`stress_cpu` / `clear_stress_cpu`):** Pure-Go duty-cycled worker goroutines (`cpu_workers` clamped to `1..runtime.NumCPU()`, `cpu_load_pct` clamped to `10..95`, default `80`) over a `100ms` period so C2 heartbeats continue normally and workers terminate cleanly on rollback.
+- **Capped Memory Pressure (`stress_memory` / `clear_stress_memory`):** Reads available headroom from Linux cgroup v2 (`/sys/fs/cgroup/memory.max` & `memory.current`), cgroup v1, and `/proc/meminfo` (`MemAvailable`/`MemTotal`), enforces a **hardcoded immutable `<= 85%` RAM safety ceiling** (clamping oversized `memory_mb` / `memory_pct` requests to prevent OOM lockups), touches one byte per `4 KiB` page in `4 MiB` chunks, and immediately reclaims buffers via `runtime.GC()` + `debug.FreeOSMemory()` on rollback or `SIGTERM`.
+- **Disk I/O Pressure (`stress_disk_io` / `clear_disk_io`):** Launches `1..4` workers (`disk_io_workers`) running sequential write + `file.Sync()` + read loops (`disk_io_block_kb` clamped to `4..1024`, default `64` KB) against a fixed `16 MiB` rolling scratch file per worker so I/O stress never fills the disk.
+- **Safe Temp Disk Fill (`fill_disk` / `clear_disk_fill`):** Writes non-sparse `4 MiB` chunked temp files (`healtest-fill-*.tmp`) strictly inside `/tmp/healtest-chaos-fill` (overridable via `CHAOS_DISK_DIR` only to validated non-system paths; `/`, `/etc`, `/usr`, `/var/lib`, `/boot`, `/home`, and symlinks into them are rejected). Queries `syscall.Statfs` to enforce a **mandatory `>= 10%` of filesystem capacity (or `256 MB` minimum, whichever is larger) free-space floor**, and guarantees 100% auto-delete of `healtest-*.tmp` files on `clear_disk_fill`, `restore_traffic`, safety-fuse expiry, `SIGTERM`/`SIGINT`, and agent **startup orphan cleanup**.
 
 ## Shared Wire Protocol (`pkg/protocol`)
 
@@ -92,6 +100,7 @@ Container images bake sensible defaults into `/app/config.yaml` (`8.8.8.8`, `8.8
 | `DEFAULT_SAFETY_FUSE_SEC` | `15` | Default autonomous rollback window in seconds |
 | `DISCONNECT_ROLLBACK_SEC` | `15` | Max wait before auto-rollback after C2 disconnect during an active fault |
 | `ALLOW_UNBOUNDED_FAULTS` | `false` | Must be `true` (with `DEFAULT_SAFETY_FUSE_SEC=0`) to allow unbounded `duration_sec: 0` faults |
+| `CHAOS_DISK_DIR` | `/tmp/healtest-chaos-fill` | Managed scratch directory for `fill_disk` and `stress_disk_io` (non-system paths only) |
 
 ## Pre-Built Multi-Arch GHCR Container Images
 
