@@ -19,6 +19,13 @@ const (
 	FrameMeshTelemetry   = "mesh_telemetry"
 	FrameRollbackAck     = "rollback_ack"
 	FrameAssertionResult = "assertion_result"
+	FrameK8sInventory    = "k8s_inventory"
+)
+
+// Canonical agent operating modes advertised in AgentHello and K8sInventoryFrame.
+const (
+	AgentModeHost       = "host"
+	AgentModeKubernetes = "kubernetes"
 )
 
 // Canonical FaultCommand actions for steady-state assertion lifecycle.
@@ -46,17 +53,28 @@ const (
 	ActionClearTCPFault  = "clear_tcp_fault"
 )
 
+// Canonical FaultCommand actions for optional Kubernetes chaos primitives.
+const (
+	ActionK8sPodKill          = "k8s_pod_kill"
+	ActionK8sContainerPause   = "k8s_container_pause"
+	ActionK8sContainerUnpause = "k8s_container_unpause"
+	ActionK8sPodNetem         = "k8s_pod_netem"
+	ActionK8sClearPodNetem    = "k8s_clear_pod_netem"
+)
+
 // AgentHello is sent over WebSocket when the agent first connects to the C2 server.
 type AgentHello struct {
-	Type            string   `json:"type"`
-	ProtocolVersion string   `json:"protocol_version,omitempty"`
-	AgentID         string   `json:"agent_id"`
-	AgentName       string   `json:"agent_name"`
-	Targets         []string `json:"targets"`
-	IP              string   `json:"ip,omitempty"`
-	Port            int      `json:"port,omitempty"`
-	Region          string   `json:"region,omitempty"`
-	Capabilities    []string `json:"capabilities,omitempty"`
+	Type            string       `json:"type"`
+	ProtocolVersion string       `json:"protocol_version,omitempty"`
+	AgentID         string       `json:"agent_id"`
+	AgentName       string       `json:"agent_name"`
+	Targets         []string     `json:"targets"`
+	IP              string       `json:"ip,omitempty"`
+	Port            int          `json:"port,omitempty"`
+	Region          string       `json:"region,omitempty"`
+	Capabilities    []string     `json:"capabilities,omitempty"`
+	AgentMode       string       `json:"agent_mode,omitempty"`
+	K8sInventory    []K8sPodInfo `json:"k8s_inventory,omitempty"`
 }
 
 // RegistrationMessage is a transition alias for AgentHello.
@@ -64,34 +82,40 @@ type RegistrationMessage = AgentHello
 
 // FaultCommand represents an incoming fault-injection or recovery instruction from the C2 server.
 type FaultCommand struct {
-	CommandID       string          `json:"command_id,omitempty"`
-	Target          string          `json:"target"`
-	Action          string          `json:"action"`
-	TargetIP        string          `json:"target_ip,omitempty"`
-	ASN             int             `json:"asn,omitempty"`
-	Count           int             `json:"count,omitempty"`
-	Interval        int             `json:"interval,omitempty"`
-	RateKbps        int             `json:"rate_kbps,omitempty"`         // For bandwidth throttling
-	DuplicatePct    int             `json:"duplicate_pct,omitempty"`     // For packet duplication
-	DNSMode         string          `json:"dns_mode,omitempty"`          // "drop", "timeout", "delay", "nxdomain"
-	DNSDelayMs      int             `json:"dns_delay_ms,omitempty"`      // Delay in ms
-	DNSTargetDomain string          `json:"dns_target_domain,omitempty"` // Optional domain scope for DNS NXDOMAIN
-	TargetPort      int             `json:"target_port,omitempty"`       // 1..65535 for port-scoped TCP faults
-	TCPMode         string          `json:"tcp_mode,omitempty"`          // "drop" | "reset"
-	ProbeType       string          `json:"probe_type,omitempty"`
-	ProbePort       int             `json:"probe_port,omitempty"`
-	DurationSec     int             `json:"duration_sec,omitempty"`
-	ExecutionID     string          `json:"execution_id,omitempty"`
-	Assertions      []AssertionSpec `json:"assertions,omitempty"`
-	CPUWorkers      int             `json:"cpu_workers,omitempty"`
-	CPULoadPct      int             `json:"cpu_load_pct,omitempty"`
-	MemoryMB        int             `json:"memory_mb,omitempty"`
-	MemoryPct       int             `json:"memory_pct,omitempty"`
-	DiskFillMB      int             `json:"disk_fill_mb,omitempty"`
-	DiskIOBlockKB   int             `json:"disk_io_block_kb,omitempty"`
-	DiskIOWorkers   int             `json:"disk_io_workers,omitempty"`
-	ProcessName     string          `json:"process_name,omitempty"`
-	Signal          string          `json:"signal,omitempty"` // "SIGTERM" (default) | "SIGKILL"
+	CommandID        string          `json:"command_id,omitempty"`
+	Target           string          `json:"target"`
+	Action           string          `json:"action"`
+	TargetIP         string          `json:"target_ip,omitempty"`
+	ASN              int             `json:"asn,omitempty"`
+	Count            int             `json:"count,omitempty"`
+	Interval         int             `json:"interval,omitempty"`
+	RateKbps         int             `json:"rate_kbps,omitempty"`         // For bandwidth throttling
+	DuplicatePct     int             `json:"duplicate_pct,omitempty"`     // For packet duplication
+	DNSMode          string          `json:"dns_mode,omitempty"`          // "drop", "timeout", "delay", "nxdomain"
+	DNSDelayMs       int             `json:"dns_delay_ms,omitempty"`      // Delay in ms
+	DNSTargetDomain  string          `json:"dns_target_domain,omitempty"` // Optional domain scope for DNS NXDOMAIN
+	TargetPort       int             `json:"target_port,omitempty"`       // 1..65535 for port-scoped TCP faults
+	TCPMode          string          `json:"tcp_mode,omitempty"`          // "drop" | "reset"
+	ProbeType        string          `json:"probe_type,omitempty"`
+	ProbePort        int             `json:"probe_port,omitempty"`
+	DurationSec      int             `json:"duration_sec,omitempty"`
+	ExecutionID      string          `json:"execution_id,omitempty"`
+	Assertions       []AssertionSpec `json:"assertions,omitempty"`
+	CPUWorkers       int             `json:"cpu_workers,omitempty"`
+	CPULoadPct       int             `json:"cpu_load_pct,omitempty"`
+	MemoryMB         int             `json:"memory_mb,omitempty"`
+	MemoryPct        int             `json:"memory_pct,omitempty"`
+	DiskFillMB       int             `json:"disk_fill_mb,omitempty"`
+	DiskIOBlockKB    int             `json:"disk_io_block_kb,omitempty"`
+	DiskIOWorkers    int             `json:"disk_io_workers,omitempty"`
+	ProcessName      string          `json:"process_name,omitempty"`
+	Signal           string          `json:"signal,omitempty"` // "SIGTERM" (default) | "SIGKILL"
+	K8sNamespace     string          `json:"k8s_namespace,omitempty"`
+	K8sPodName       string          `json:"k8s_pod_name,omitempty"`
+	K8sLabelSelector string          `json:"k8s_label_selector,omitempty"`
+	K8sContainerName string          `json:"k8s_container_name,omitempty"`
+	LatencyMs        int             `json:"latency_ms,omitempty"`
+	LossPct          float64         `json:"loss_pct,omitempty"`
 }
 
 // ChaosCommand is a transition alias for FaultCommand.
@@ -216,6 +240,29 @@ type MeshTelemetryMessage struct {
 	SourceAgent string            `json:"source_agent"`
 	Timestamp   time.Time         `json:"timestamp"`
 	MeshProbes  []MeshProbeResult `json:"mesh_probes"`
+}
+
+// K8sPodInfo summarizes a discoverable Kubernetes pod for C2 inventory and fault targeting.
+type K8sPodInfo struct {
+	Cluster    string            `json:"cluster,omitempty"`
+	Namespace  string            `json:"namespace"`
+	PodName    string            `json:"pod_name"`
+	NodeName   string            `json:"node_name,omitempty"`
+	PodIP      string            `json:"pod_ip,omitempty"`
+	Phase      string            `json:"phase,omitempty"`
+	Labels     map[string]string `json:"labels,omitempty"`
+	Containers []string          `json:"containers,omitempty"`
+}
+
+// K8sInventoryFrame streams periodic Kubernetes pod inventory snapshots from the agent to C2.
+type K8sInventoryFrame struct {
+	Type         string       `json:"type"` // FrameK8sInventory ("k8s_inventory")
+	AgentID      string       `json:"agent_id"`
+	AgentMode    string       `json:"agent_mode,omitempty"`
+	Cluster      string       `json:"cluster,omitempty"`
+	NodeName     string       `json:"node_name,omitempty"`
+	K8sInventory []K8sPodInfo `json:"k8s_inventory"`
+	Timestamp    time.Time    `json:"timestamp"`
 }
 
 // ValidateProtocolVersion accepts empty strings (legacy v0 agents) and compatible

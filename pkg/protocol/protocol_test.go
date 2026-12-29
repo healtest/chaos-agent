@@ -541,3 +541,173 @@ func TestHostResourceFaultCommands_RoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestK8sWireContract_RoundTrip(t *testing.T) {
+	pod := K8sPodInfo{
+		Cluster:    "staging-k3s",
+		Namespace:  "healtest-demo",
+		PodName:    "payments-api-7f9b",
+		NodeName:   "pi5-worker-1",
+		PodIP:      "10.42.0.18",
+		Phase:      "Running",
+		Labels:     map[string]string{"app": "payments-api", "tier": "backend"},
+		Containers: []string{"api", "sidecar"},
+	}
+
+	hello := AgentHello{
+		Type:            FrameRegistration,
+		ProtocolVersion: CurrentProtocolVersion,
+		AgentID:         "k8s-node-1",
+		AgentName:       "k8s-node-1",
+		Targets:         []string{"8.8.8.8"},
+		AgentMode:       AgentModeKubernetes,
+		K8sInventory:    []K8sPodInfo{pod},
+	}
+	rawHello, err := json.Marshal(hello)
+	if err != nil {
+		t.Fatalf("marshal AgentHello with k8s fields: %v", err)
+	}
+	var helloKeys map[string]any
+	if err := json.Unmarshal(rawHello, &helloKeys); err != nil {
+		t.Fatalf("unmarshal hello keys: %v", err)
+	}
+	if helloKeys["agent_mode"] != AgentModeKubernetes {
+		t.Errorf("expected agent_mode=%q, got %v", AgentModeKubernetes, helloKeys["agent_mode"])
+	}
+	if _, ok := helloKeys["k8s_inventory"]; !ok {
+		t.Errorf("missing expected JSON key k8s_inventory in %s", string(rawHello))
+	}
+	var decodedHello AgentHello
+	if err := json.Unmarshal(rawHello, &decodedHello); err != nil {
+		t.Fatalf("unmarshal AgentHello: %v", err)
+	}
+	if !reflect.DeepEqual(hello, decodedHello) {
+		t.Errorf("AgentHello round-trip mismatch:\n got: %+v\nwant: %+v", decodedHello, hello)
+	}
+
+	ts := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	invFrame := K8sInventoryFrame{
+		Type:         FrameK8sInventory,
+		AgentID:      "k8s-node-1",
+		AgentMode:    AgentModeKubernetes,
+		Cluster:      "staging-k3s",
+		NodeName:     "pi5-worker-1",
+		K8sInventory: []K8sPodInfo{pod},
+		Timestamp:    ts,
+	}
+	rawInv, err := json.Marshal(invFrame)
+	if err != nil {
+		t.Fatalf("marshal K8sInventoryFrame: %v", err)
+	}
+	var invKeys map[string]any
+	if err := json.Unmarshal(rawInv, &invKeys); err != nil {
+		t.Fatalf("unmarshal inv keys: %v", err)
+	}
+	if invKeys["type"] != FrameK8sInventory {
+		t.Errorf("expected type=%q, got %v", FrameK8sInventory, invKeys["type"])
+	}
+	if _, ok := invKeys["k8s_inventory"]; !ok {
+		t.Errorf("missing k8s_inventory key in %s", string(rawInv))
+	}
+	var decodedInv K8sInventoryFrame
+	if err := json.Unmarshal(rawInv, &decodedInv); err != nil {
+		t.Fatalf("unmarshal K8sInventoryFrame: %v", err)
+	}
+	if !reflect.DeepEqual(invFrame, decodedInv) {
+		t.Errorf("K8sInventoryFrame round-trip mismatch:\n got: %+v\nwant: %+v", decodedInv, invFrame)
+	}
+
+	cmds := []struct {
+		name         string
+		cmd          FaultCommand
+		expectedKeys []string
+	}{
+		{
+			name: "k8s_pod_kill",
+			cmd: FaultCommand{
+				CommandID:        "cmd-k8s-kill",
+				Target:           "k8s-node-1",
+				Action:           ActionK8sPodKill,
+				K8sNamespace:     "healtest-demo",
+				K8sPodName:       "payments-api-7f9b",
+				K8sLabelSelector: "app=payments-api",
+			},
+			expectedKeys: []string{"action", "k8s_namespace", "k8s_pod_name", "k8s_label_selector"},
+		},
+		{
+			name: "k8s_container_pause",
+			cmd: FaultCommand{
+				CommandID:        "cmd-k8s-pause",
+				Target:           "k8s-node-1",
+				Action:           ActionK8sContainerPause,
+				K8sNamespace:     "healtest-demo",
+				K8sPodName:       "payments-api-7f9b",
+				K8sContainerName: "api",
+				DurationSec:      15,
+			},
+			expectedKeys: []string{"action", "k8s_namespace", "k8s_pod_name", "k8s_container_name", "duration_sec"},
+		},
+		{
+			name: "k8s_container_unpause",
+			cmd: FaultCommand{
+				CommandID:        "cmd-k8s-unpause",
+				Target:           "k8s-node-1",
+				Action:           ActionK8sContainerUnpause,
+				K8sNamespace:     "healtest-demo",
+				K8sPodName:       "payments-api-7f9b",
+				K8sContainerName: "api",
+			},
+			expectedKeys: []string{"action", "k8s_namespace", "k8s_pod_name", "k8s_container_name"},
+		},
+		{
+			name: "k8s_pod_netem",
+			cmd: FaultCommand{
+				CommandID:    "cmd-k8s-netem",
+				Target:       "k8s-node-1",
+				Action:       ActionK8sPodNetem,
+				K8sNamespace: "healtest-demo",
+				K8sPodName:   "payments-api-7f9b",
+				LatencyMs:    120,
+				LossPct:      12.5,
+				DurationSec:  15,
+			},
+			expectedKeys: []string{"action", "k8s_namespace", "k8s_pod_name", "latency_ms", "loss_pct", "duration_sec"},
+		},
+		{
+			name: "k8s_clear_pod_netem",
+			cmd: FaultCommand{
+				CommandID:    "cmd-k8s-clear-netem",
+				Target:       "k8s-node-1",
+				Action:       ActionK8sClearPodNetem,
+				K8sNamespace: "healtest-demo",
+				K8sPodName:   "payments-api-7f9b",
+			},
+			expectedKeys: []string{"action", "k8s_namespace", "k8s_pod_name"},
+		},
+	}
+
+	for _, tc := range cmds {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.cmd)
+			if err != nil {
+				t.Fatalf("marshal %s: %v", tc.name, err)
+			}
+			var keys map[string]any
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Fatalf("unmarshal keys for %s: %v", tc.name, err)
+			}
+			for _, k := range tc.expectedKeys {
+				if _, ok := keys[k]; !ok {
+					t.Errorf("missing expected JSON key %q in %s", k, string(raw))
+				}
+			}
+			var decoded FaultCommand
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(tc.cmd, decoded) {
+				t.Errorf("%s round-trip mismatch:\n got: %+v\nwant: %+v", tc.name, decoded, tc.cmd)
+			}
+		})
+	}
+}
