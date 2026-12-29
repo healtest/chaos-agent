@@ -1,0 +1,108 @@
+# Default values for healtest-agent.
+# This chart deploys HealTest chaos-agent as a least-privilege DaemonSet running in
+# opt-in Kubernetes mode (AGENT_MODE=kubernetes) with outbound-only wss:// transport.
+
+image:
+  # Multi-arch (linux/amd64 + linux/arm64) image hosted on GHCR (zero docker.io pulls).
+  repository: ghcr.io/healtest/chaos-agent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Reference pre-created docker-registry secrets for private GHCR repositories:
+#   imagePullSecrets:
+#     - name: ghcr-pull-secret
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+c2:
+  # Outbound WebSocket URL to the HealTest C2 server (wss:// enforced by default).
+  url: "wss://c2.example.com/ws/agent"
+  # Set true ONLY for local dev/lab clusters without TLS (never in staging/prod).
+  allowInsecureWs: false
+  # Pre-created Kubernetes Secret in the release namespace holding the agent API key.
+  existingSecret: ""
+  # Key inside existingSecret containing the agent API key.
+  secretKey: "HEALTEST_API_KEY"
+  # Optional ConfigMap containing a custom PEM CA bundle for wss:// verification.
+  caCertConfigMap: ""
+  caCertKey: "ca.crt"
+
+agent:
+  # Optional prefix prepended to $(NODE_NAME) when forming AGENT_NAME.
+  namePrefix: ""
+  region: "kubernetes"
+  # Optional probe overrides (leave empty to use baked /app/config.yaml defaults).
+  targetIp: ""
+  probeType: ""
+  probePort: 0
+
+kubernetes:
+  # Optional cluster identifier reported in AgentHello and K8sInventoryFrame.
+  clusterName: ""
+  # Explicit namespace allowlist (passed as K8S_ALLOWED_NAMESPACES and used to scope
+  # least-privilege Role + RoleBinding manifests). Protected system namespaces
+  # (kube-system, kube-public, kube-node-lease) are unconditionally rejected.
+  targetNamespaces:
+    - healtest-demo
+
+rbac:
+  create: true
+  # Opt-in ONLY: when false (default), creates Namespace-scoped Role + RoleBinding
+  # strictly in each kubernetes.targetNamespaces entry (pods: get/list/watch/delete).
+  # Set true ONLY if you explicitly need cluster-wide pod discovery/faults.
+  clusterWide: false
+
+safety:
+  # Autonomous agent-side dead-man's switch duration in seconds.
+  defaultFuseSec: 15
+  # Max wait before auto-rollback if C2 WebSocket disconnects during an active fault.
+  disconnectRollbackSec: 15
+  # Must remain false unless unbounded duration_sec=0 faults are explicitly authorized.
+  allowUnboundedFaults: false
+
+privacy:
+  # Set true to omit local node/pod IP from registration frames.
+  anonymizeLocalIp: false
+
+securityContext:
+  # Least-privilege default: non-privileged, drop ALL capabilities, add only NET_ADMIN & NET_RAW.
+  # Set privileged: true ONLY if host netns / cgroup v2 pause requires elevated host privileges.
+  privileged: false
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+    add:
+      - NET_ADMIN
+      - NET_RAW
+
+# Opt-in host access toggles (disabled by default for least privilege):
+# - hostPID: true allows resolving local pod network namespaces under /proc/<pid>/ns/net for k8s_pod_netem.
+# - mountCgroupFs: true mounts /sys/fs/cgroup for cgroup v2 cgroup.freeze container pause (k8s_container_pause).
+hostPID: false
+mountCgroupFs: false
+
+# Low footprint suitable for k3s on Raspberry Pi 5 (arm64) as well as cloud nodes (amd64).
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 256Mi
+
+terminationGracePeriodSeconds: 30
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

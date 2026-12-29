@@ -1,0 +1,14 @@
+apiVersion: v2
+name: healtest-agent
+description: Least-privilege Kubernetes DaemonSet chart for the HealTest Chaos Agent (outbound WSS)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - chaos-engineering
+  - resilience
+  - kubernetes
+  - healtest
+home: https://github.com/HealTest/chaos-agent
+sources:
+  - https://github.com/HealTest/chaos-agent
