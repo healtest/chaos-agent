@@ -9,6 +9,9 @@
 | **Go Standard Library** | Go 1.26.5 | BSD-3-Clause | Copyright (c) The Go Authors |
 | **Gorilla WebSocket** (`github.com/gorilla/websocket`) | `v1.5.3` | BSD-2-Clause | Copyright (c) The Gorilla WebSocket Authors |
 | **go-yaml** (`gopkg.in/yaml.v3`) | `v3.0.1` | MIT / Apache-2.0 | Copyright (c) Canonical Ltd. and contributors |
+| **Kubernetes Client Go** (`k8s.io/client-go`) | `v0.32.3` | Apache-2.0 | Copyright (c) The Kubernetes Authors |
+| **Kubernetes API Machinery** (`k8s.io/apimachinery`) | `v0.32.3` | Apache-2.0 | Copyright (c) The Kubernetes Authors |
+| **Kubernetes Core API** (`k8s.io/api`) | `v0.32.3` | Apache-2.0 | Copyright (c) The Kubernetes Authors |
 
 ## FRRouting (FRR) GPL-2.0 Boundary Statement
 
