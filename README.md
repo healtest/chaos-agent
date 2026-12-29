@@ -14,6 +14,7 @@
 - **FRRouting BGP Control (`network/bgp.go`):** BGP neighbor shutdown, restoration, flapping, and FIB convergence benchmarking via CLI-only `vtysh` subprocess calls.
 - **Pure-Go Host Resource & Process Chaos (`host/stress.go`, `host/disk.go`, `host/process.go`):** Duty-cycled CPU burn (`stress_cpu`), cgroup/procfs-aware capped memory pressure (`stress_memory`), rolling-file disk I/O pressure (`stress_disk_io`), headroom-guarded temporary disk fill (`fill_disk`), and fail-closed allowlisted process termination (`kill_process`)—all implemented in pure Go with zero external stress binaries (`stress-ng`) and wired directly into `SafetyFuseManager`.
 - **L7 DNS & Port-Scoped TCP Dependency Faults (`network/l7_faults.go`):** Pure-Go RFC 1035 DNS `NXDOMAIN` UDP responder (`dns_mode: "nxdomain"`, with optional `dns_target_domain` scoping and C2 hostname bypass), tagged DNS `timeout`/`drop` rules, and tagged port-scoped TCP `drop`/`reset` (`REJECT --reject-with tcp-reset`) rules (`inject_tcp_fault` / `clear_tcp_fault`) with deterministic `healtest-l7-dns`/`healtest-l7-tcp` cleanup.
+- **Optional Kubernetes Fault Runner (`k8s/`, `AGENT_MODE=kubernetes` / `--k8s`):** Strictly opt-in (zero K8s client initialization in default `AGENT_MODE=host`), supporting local-node pod discovery (`k8s_inventory` every `10s`), Pod Kill (`k8s_pod_kill`), cgroup v2 Container Pause/Unpause (`k8s_container_pause` / `k8s_container_unpause`), and Pod Network Latency/Loss (`k8s_pod_netem` / `k8s_clear_pod_netem`) with an immutable protected namespace denylist (`kube-system`, `kube-public`, `kube-node-lease`, and self pod) and full `SafetyFuseManager` rollback. Packaged via a least-privilege Helm v3 DaemonSet chart at [`deploy/helm/healtest-agent`](./deploy/helm/healtest-agent/README.md).
 - **TLS & Edge Privacy:** Runtime container images ship with Debian `ca-certificates` (`/etc/ssl/certs/ca-certificates.crt`) for out-of-the-box `wss://` verification, optional custom CA merging via `CA_CERT_PATH` (TLS 1.2+ minimum), and edge-level IP anonymization via `ANONYMIZE_LOCAL_IP=true`.
 
 ## Privileges & Safety Guardrails
@@ -53,7 +54,7 @@ import "github.com/HealTest/chaos-agent/pkg/protocol"
 
 - **Protocol Version:** `protocol.CurrentProtocolVersion` (`"1.0"`). The agent sends `"protocol_version": "1.0"` in its initial `AgentHello` (`type: "registration"`) frame.
 - **Version Negotiation:** `protocol.ValidateProtocolVersion(version)` accepts `""` (legacy v0 compatibility) and any major-version `"1.x"` string, rejecting malformed strings or incompatible major versions (e.g., `"0.9"`, `"2.0"`).
-- **Canonical Wire Types:** `AgentHello` (alias `RegistrationMessage`), `FaultCommand` (alias `ChaosCommand`, including `execution_id` and `assertions` for `set_assertions`/`clear_assertions`), `TelemetryFrame`, `ProbeResult` (including `dns_answers`), `PathHop`, `RollbackAck`, `AssertionSpec`, `AssertionResult`, `AssertionFrame` (`type: "assertion_result"`), `MeshPeer`, `MeshUpdateMessage`, `MeshProbeResult`, and `MeshTelemetryMessage`.
+- **Canonical Wire Types:** `AgentHello` (alias `RegistrationMessage`, with `agent_mode` and optional `k8s_inventory`), `FaultCommand` (alias `ChaosCommand`, including `execution_id`, `assertions`, host/L7 fields, and K8s target fields), `TelemetryFrame`, `ProbeResult` (including `dns_answers`), `PathHop`, `RollbackAck`, `AssertionSpec`, `AssertionResult`, `AssertionFrame` (`type: "assertion_result"`), `K8sPodInfo`, `K8sInventoryFrame` (`type: "k8s_inventory"`), `MeshPeer`, `MeshUpdateMessage`, `MeshProbeResult`, and `MeshTelemetryMessage`.
 
 ### Steady-State Assertion Wire Frames (`AssertionFrame`)
 
@@ -107,6 +108,18 @@ Container images bake sensible defaults into `/app/config.yaml` (`8.8.8.8`, `8.8
 | `ALLOW_UNBOUNDED_FAULTS` | `false` | Must be `true` (with `DEFAULT_SAFETY_FUSE_SEC=0`) to allow unbounded `duration_sec: 0` faults |
 | `CHAOS_DISK_DIR` | `/tmp/healtest-chaos-fill` | Managed scratch directory for `fill_disk` and `stress_disk_io` (non-system paths only) |
 | `ALLOWED_KILL_PROCESSES` | *(empty — fail closed)* | Comma-separated process names explicitly opted in for `kill_process` (never overrides the hardcoded critical-daemon denylist) |
+| `AGENT_MODE` / `--k8s` | `host` | Set `kubernetes` (or pass `--k8s`) to enable the optional Kubernetes fault runner (`host` initializes zero K8s clients) |
+| `K8S_ALLOWED_NAMESPACES` | *(unset)* | Comma-separated opt-in namespace allowlist in Kubernetes mode (never overrides the hardcoded `kube-system`/`kube-public`/`kube-node-lease` denylist) |
+| `POD_NAME` / `POD_NAMESPACE` / `NODE_NAME` | *(Downward API)* | In-cluster pod identity used to block self-targeting and scope discovery/faults to the local node |
+| `K8S_CLUSTER_NAME` | *(unset)* | Optional cluster identifier attached to `K8sPodInfo` and `K8sInventoryFrame` |
+
+## Optional Kubernetes Mode & Helm Chart
+
+When running on Kubernetes (`k3s`, `kind`, EKS, GKE), enable `AGENT_MODE=kubernetes` (or `--k8s`) to reuse the same outbound-only `wss://` channel and autonomous `SafetyFuseManager` without deploying cluster CRD operators:
+
+- **Immutable Safety Guard:** Always rejects `kube-system`, `kube-public`, `kube-node-lease`, the agent's own `POD_NAME`, `hostNetwork` pods for netem, and any namespace outside `K8S_ALLOWED_NAMESPACES`.
+- **Supported K8s Fault Actions:** `k8s_pod_kill`, `k8s_container_pause` / `k8s_container_unpause` (cgroup v2 `cgroup.freeze`, auto-thawed by `SafetyFuseManager`), and `k8s_pod_netem` / `k8s_clear_pod_netem` (pod netns `tc netem delay`/`loss`, auto-cleared by `SafetyFuseManager`).
+- **Least-Privilege DaemonSet Helm Chart:** See [`deploy/helm/healtest-agent/README.md`](./deploy/helm/healtest-agent/README.md) for installation, `existingSecret`, private GHCR `imagePullSecrets`, and RBAC audit details.
 
 ## Pre-Built Multi-Arch GHCR Container Images
 
