@@ -43,6 +43,18 @@ jobs:
       - name: Run Protocol Verification Suite
         run: bash tests/protocol_test.sh
 
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Validate Helm Chart (Lint, Template & Safety Guard)
+        run: |
+          helm lint deploy/helm/healtest-agent
+          helm template test deploy/helm/healtest-agent --set c2.existingSecret=demo-secret > /dev/null
+          if helm template test deploy/helm/healtest-agent --set c2.existingSecret=demo-secret --set 'kubernetes.targetNamespaces={kube-system}' >/dev/null 2>&1; then
+            echo "ERROR: Helm chart failed to reject protected kube-system namespace!"
+            exit 1
+          fi
+
       - name: Build Local Docker Image & Verify Runtime Assets
         run: |
           docker build -t chaos-agent-ci .
