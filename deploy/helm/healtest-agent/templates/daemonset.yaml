@@ -1,0 +1,157 @@
+{{- include "healtest-agent.validateNamespaces" . -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "healtest-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "healtest-agent.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "healtest-agent.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        {{- include "healtest-agent.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "healtest-agent.serviceAccountName" . }}
+      {{- if .Values.hostPID }}
+      hostPID: true
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: chaos-agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            privileged: {{ .Values.securityContext.privileged }}
+            {{- if not .Values.securityContext.privileged }}
+            allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+            {{- end }}
+            capabilities:
+              drop:
+                {{- toYaml .Values.securityContext.capabilities.drop | nindent 16 }}
+              add:
+                {{- toYaml .Values.securityContext.capabilities.add | nindent 16 }}
+          env:
+            - name: AGENT_MODE
+              value: "kubernetes"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: AGENT_NAME
+              {{- if .Values.agent.namePrefix }}
+              value: "{{ .Values.agent.namePrefix }}-$(NODE_NAME)"
+              {{- else }}
+              value: "$(NODE_NAME)"
+              {{- end }}
+            - name: AGENT_REGION
+              value: {{ .Values.agent.region | default "kubernetes" | quote }}
+            - name: C2_URL
+              value: {{ .Values.c2.url | quote }}
+            - name: ALLOW_INSECURE_WS
+              value: {{ .Values.c2.allowInsecureWs | quote }}
+            {{- if .Values.c2.existingSecret }}
+            - name: HEALTEST_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.c2.existingSecret | quote }}
+                  key: {{ .Values.c2.secretKey | default "HEALTEST_API_KEY" | quote }}
+                  optional: false
+            {{- end }}
+            {{- if .Values.c2.caCertConfigMap }}
+            - name: CA_CERT_PATH
+              value: "/etc/healtest/ca/{{ .Values.c2.caCertKey | default "ca.crt" }}"
+            {{- end }}
+            {{- if .Values.kubernetes.clusterName }}
+            - name: K8S_CLUSTER_NAME
+              value: {{ .Values.kubernetes.clusterName | quote }}
+            {{- end }}
+            {{- $allowedNS := include "healtest-agent.allowedNamespacesCSV" . }}
+            {{- if $allowedNS }}
+            - name: K8S_ALLOWED_NAMESPACES
+              value: {{ $allowedNS | quote }}
+            {{- end }}
+            {{- if .Values.agent.targetIp }}
+            - name: TARGET_IP
+              value: {{ .Values.agent.targetIp | quote }}
+            {{- end }}
+            {{- if .Values.agent.probeType }}
+            - name: PROBE_TYPE
+              value: {{ .Values.agent.probeType | quote }}
+            {{- end }}
+            {{- if gt (int (.Values.agent.probePort | default 0)) 0 }}
+            - name: PROBE_PORT
+              value: {{ .Values.agent.probePort | quote }}
+            {{- end }}
+            - name: DEFAULT_SAFETY_FUSE_SEC
+              value: {{ .Values.safety.defaultFuseSec | quote }}
+            - name: DISCONNECT_ROLLBACK_SEC
+              value: {{ .Values.safety.disconnectRollbackSec | quote }}
+            - name: ALLOW_UNBOUNDED_FAULTS
+              value: {{ .Values.safety.allowUnboundedFaults | quote }}
+            - name: ANONYMIZE_LOCAL_IP
+              value: {{ .Values.privacy.anonymizeLocalIp | quote }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if or .Values.c2.caCertConfigMap .Values.mountCgroupFs }}
+          volumeMounts:
+            {{- if .Values.c2.caCertConfigMap }}
+            - name: c2-ca-cert
+              mountPath: /etc/healtest/ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.mountCgroupFs }}
+            - name: host-cgroup
+              mountPath: /sys/fs/cgroup
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.c2.caCertConfigMap .Values.mountCgroupFs }}
+      volumes:
+        {{- if .Values.c2.caCertConfigMap }}
+        - name: c2-ca-cert
+          configMap:
+            name: {{ .Values.c2.caCertConfigMap | quote }}
+        {{- end }}
+        {{- if .Values.mountCgroupFs }}
+        - name: host-cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

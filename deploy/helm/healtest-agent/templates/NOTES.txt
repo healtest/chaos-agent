@@ -1,0 +1,20 @@
+HealTest Chaos Agent ({{ include "healtest-agent.fullname" . }}) has been deployed in Kubernetes mode.
+
+  Namespace:          {{ .Release.Namespace }}
+  Image:              {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+  C2 Endpoint:        {{ .Values.c2.url }}
+  RBAC Scope:         {{- if .Values.rbac.clusterWide }} ClusterRole (cluster-wide opt-in){{- else }} Namespace-scoped Role/RoleBinding: {{ include "healtest-agent.allowedNamespacesCSV" . }}{{- end }}
+  Safety Fuse:        {{ .Values.safety.defaultFuseSec }}s (disconnect rollback: {{ .Values.safety.disconnectRollbackSec }}s)
+{{- if not .Values.c2.existingSecret }}
+
+WARNING: c2.existingSecret is not set. The agent refuses to start without HEALTEST_API_KEY.
+Create a secret and upgrade the release:
+  kubectl -n {{ .Release.Namespace }} create secret generic healtest-agent-key \
+    --from-literal=HEALTEST_API_KEY='<your-agent-api-key>'
+  helm upgrade {{ .Release.Name }} deploy/helm/healtest-agent -n {{ .Release.Namespace }} \
+    --reuse-values --set c2.existingSecret=healtest-agent-key
+{{- end }}
+
+Inspect DaemonSet pods and logs:
+  kubectl -n {{ .Release.Namespace }} get daemonset {{ include "healtest-agent.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} --tail=50
