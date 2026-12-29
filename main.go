@@ -27,6 +27,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/HealTest/chaos-agent/host"
+	"github.com/HealTest/chaos-agent/k8s"
 	"github.com/HealTest/chaos-agent/mesh"
 	"github.com/HealTest/chaos-agent/network"
 	"github.com/HealTest/chaos-agent/pkg/protocol"
@@ -86,8 +87,56 @@ var (
 	processLister          host.ProcessLister
 	processSignaler        host.Signaler
 	l7Mgr                  = network.NewL7FaultManager(ensureC2ControlPlanePreserved)
+	k8sRunner              *k8s.FaultRunner
 	immediateTelemetryChan = make(chan protocol.TelemetryFrame, 20)
 )
+
+func getK8sRunner() *k8s.FaultRunner {
+	hostMgrMu.RLock()
+	kr := k8sRunner
+	hostMgrMu.RUnlock()
+	return kr
+}
+
+func setK8sRunner(kr *k8s.FaultRunner) {
+	hostMgrMu.Lock()
+	k8sRunner = kr
+	hostMgrMu.Unlock()
+}
+
+func emitK8sStatusAck(fuseMgr *safety.SafetyFuseManager, agentID, commandID, reason string, cleared []string, err error) {
+	if fuseMgr == nil {
+		return
+	}
+	ack := protocol.RollbackAck{
+		Type:           protocol.FrameRollbackAck,
+		AgentID:        agentID,
+		CommandID:      commandID,
+		Reason:         reason,
+		ClearedActions: cleared,
+		Success:        err == nil,
+		Timestamp:      time.Now().UTC(),
+	}
+	if err != nil {
+		ack.Error = err.Error()
+	}
+	fuseMgr.EmitAck(ack)
+}
+
+func resolveAgentMode(k8sFlag bool) (string, error) {
+	if k8sFlag {
+		return protocol.AgentModeKubernetes, nil
+	}
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("AGENT_MODE")))
+	switch raw {
+	case "", protocol.AgentModeHost:
+		return protocol.AgentModeHost, nil
+	case protocol.AgentModeKubernetes, "k8s":
+		return protocol.AgentModeKubernetes, nil
+	default:
+		return "", fmt.Errorf("invalid AGENT_MODE %q: expected %q or %q", raw, protocol.AgentModeHost, protocol.AgentModeKubernetes)
+	}
+}
 
 func setAllowedKillProcesses(procs []string) {
 	hostMgrMu.Lock()
@@ -396,6 +445,9 @@ func clearChaos() {
 	if dm != nil {
 		_ = dm.CleanupAll()
 	}
+	if kr := getK8sRunner(); kr != nil {
+		_ = kr.CleanupAll()
+	}
 	network.RestoreBGPNeighbor(bgpASN, bgpPeer)
 	bgpMutex.Lock()
 	bgpPeerDropped = false
@@ -569,6 +621,89 @@ func executeChaos(ctx context.Context, cmd protocol.FaultCommand, agentID string
 			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionInjectTCPFault)
 		}
 		log.Println("SUCCESS: Port-scoped TCP fault rules removed!")
+
+	case protocol.ActionK8sPodKill:
+		kr := getK8sRunner()
+		if kr == nil {
+			log.Println("k8s_pod_kill denied: agent is running in host mode (enable AGENT_MODE=kubernetes or --k8s)")
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_pod_kill_denied", nil, errors.New("kubernetes mode is not enabled on this agent"))
+			return
+		}
+		killed, err := kr.KillPod(ctx, cmd.K8sNamespace, cmd.K8sPodName, cmd.K8sLabelSelector, nil)
+		if err != nil {
+			log.Printf("k8s_pod_kill denied/failed (ns=%q, pod=%q, selector=%q): %v\n", cmd.K8sNamespace, cmd.K8sPodName, cmd.K8sLabelSelector, err)
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_pod_kill_denied", nil, err)
+			return
+		}
+		log.Printf("SUCCESS: k8s_pod_kill deleted pod %s/%s!\n", killed.Namespace, killed.PodName)
+		emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, fmt.Sprintf("k8s_pod_kill_completed:%s/%s", killed.Namespace, killed.PodName), []string{protocol.ActionK8sPodKill}, nil)
+
+	case protocol.ActionK8sContainerPause:
+		kr := getK8sRunner()
+		if kr == nil {
+			log.Println("k8s_container_pause denied: agent is running in host mode (enable AGENT_MODE=kubernetes or --k8s)")
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_container_pause_denied", nil, errors.New("kubernetes mode is not enabled on this agent"))
+			return
+		}
+		target, err := kr.PauseContainer(ctx, cmd.K8sNamespace, cmd.K8sPodName, cmd.K8sLabelSelector, cmd.K8sContainerName)
+		if err != nil {
+			log.Printf("k8s_container_pause rejected/failed: %v\n", err)
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_container_pause_denied", nil, err)
+			return
+		}
+		armFault(fuseMgr, cmd)
+		log.Printf("SUCCESS: k8s_container_pause froze %s/%s/%s!\n", target.Namespace, target.PodName, target.ContainerName)
+
+	case protocol.ActionK8sContainerUnpause:
+		kr := getK8sRunner()
+		if kr == nil {
+			log.Println("k8s_container_unpause ignored: agent is running in host mode")
+			return
+		}
+		n, err := kr.UnpauseContainer(ctx, cmd.K8sNamespace, cmd.K8sPodName, cmd.K8sLabelSelector, cmd.K8sContainerName)
+		if err != nil {
+			log.Printf("k8s_container_unpause warning: %v\n", err)
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_container_unpause_failed", nil, err)
+			return
+		}
+		if fuseMgr != nil && kr.ActivePausedCount() == 0 {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionK8sContainerPause)
+		}
+		log.Printf("SUCCESS: k8s_container_unpause thawed %d container(s)!\n", n)
+
+	case protocol.ActionK8sPodNetem:
+		kr := getK8sRunner()
+		if kr == nil {
+			log.Println("k8s_pod_netem denied: agent is running in host mode (enable AGENT_MODE=kubernetes or --k8s)")
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_pod_netem_denied", nil, errors.New("kubernetes mode is not enabled on this agent"))
+			return
+		}
+		spec := k8s.PodNetemSpec{LatencyMs: cmd.LatencyMs, LossPct: cmd.LossPct}
+		target, err := kr.ApplyPodNetem(ctx, cmd.K8sNamespace, cmd.K8sPodName, cmd.K8sLabelSelector, spec)
+		if err != nil {
+			log.Printf("k8s_pod_netem rejected/failed: %v\n", err)
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_pod_netem_denied", nil, err)
+			return
+		}
+		armFault(fuseMgr, cmd)
+		log.Printf("SUCCESS: k8s_pod_netem applied (delay=%dms, loss=%.2f%%) to %s/%s!\n", spec.LatencyMs, spec.LossPct, target.Namespace, target.PodName)
+
+	case protocol.ActionK8sClearPodNetem:
+		kr := getK8sRunner()
+		if kr == nil {
+			log.Println("k8s_clear_pod_netem ignored: agent is running in host mode")
+			return
+		}
+		n, err := kr.ClearPodNetem(ctx, cmd.K8sNamespace, cmd.K8sPodName, cmd.K8sLabelSelector)
+		if err != nil {
+			log.Printf("k8s_clear_pod_netem warning: %v\n", err)
+			emitK8sStatusAck(fuseMgr, agentID, cmd.CommandID, "k8s_clear_pod_netem_failed", nil, err)
+			return
+		}
+		if fuseMgr != nil && kr.ActiveNetemCount() == 0 {
+			fuseMgr.ClearActions(cmd.CommandID, protocol.ActionK8sPodNetem)
+		}
+		log.Printf("SUCCESS: k8s_clear_pod_netem cleared %d pod(s)!\n", n)
 
 	case "set_target":
 		if cmd.TargetIP != "" {
@@ -1207,9 +1342,15 @@ func loadEnv(filePath string) {
 func main() {
 	configFlag := flag.String("config", "", "Path to YAML configuration file (overrides CONFIG_PATH)")
 	allowInsecureWSFlag := flag.Bool("allow-insecure-ws", false, "Allow plaintext ws:// C2 connections (local lab testing only)")
+	k8sFlag := flag.Bool("k8s", false, "Enable optional Kubernetes fault runner mode (equivalent to AGENT_MODE=kubernetes)")
 	flag.Parse()
 
 	loadEnv(".env")
+
+	agentMode, err := resolveAgentMode(*k8sFlag)
+	if err != nil {
+		log.Fatalf("Fatal: %v", err)
+	}
 
 	cfgPath := resolveConfigPath(*configFlag)
 	cfg, err := loadConfig(cfgPath)
@@ -1301,6 +1442,21 @@ func main() {
 		return nil
 	})
 
+	var k8sInventoryChan chan protocol.K8sInventoryFrame
+	if agentMode == protocol.AgentModeKubernetes {
+		k8sCfg := k8s.LoadConfigFromEnv()
+		k8sClient, clientErr := k8s.NewClientset(k8sCfg.KubeconfigPath)
+		if clientErr != nil {
+			log.Fatalf("Fatal: Kubernetes mode initialization failed: %v", clientErr)
+		}
+		kr := k8s.NewRunner(k8sClient, k8sCfg)
+		setK8sRunner(kr)
+		fuseMgr.RegisterCleanup("k8s", kr.CleanupAll)
+		k8sInventoryChan = make(chan protocol.K8sInventoryFrame, 4)
+		log.Printf("[%s] Kubernetes mode enabled (node=%q, pod=%s/%s, allowed_namespaces=%v)",
+			agentID, k8sCfg.NodeName, k8sCfg.PodNamespace, k8sCfg.PodName, k8sCfg.AllowedNamespaces)
+	}
+
 	// Startup orphan cleanup before dialing C2: preserve C2 control-plane rules and purge leftover faults.
 	log.Printf("[%s] Running startup orphan-rule cleanup...", agentID)
 	ensureC2ControlPlanePreserved()
@@ -1308,6 +1464,10 @@ func main() {
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
+
+	if kr := getK8sRunner(); kr != nil && k8sInventoryChan != nil {
+		go kr.StreamInventory(rootCtx, agentID, k8s.DefaultInventoryInterval, k8sInventoryChan)
+	}
 
 	prober := mesh.NewProber(agentID, 2*time.Second)
 	meshTelemetryChan := make(chan protocol.MeshTelemetryMessage, 20)
@@ -1349,6 +1509,17 @@ func main() {
 		session.Set(conn)
 		log.Printf("[%s] Connected successfully to C2 Server!", agentID)
 
+		var initialK8sInventory []protocol.K8sPodInfo
+		if kr := getK8sRunner(); kr != nil {
+			invCtx, invCancel := context.WithTimeout(rootCtx, 3*time.Second)
+			if pods, invErr := kr.DiscoverPods(invCtx); invErr == nil {
+				initialK8sInventory = pods
+			} else {
+				log.Printf("[%s] Initial K8s pod discovery warning: %v", agentID, invErr)
+			}
+			invCancel()
+		}
+
 		regMsg := protocol.AgentHello{
 			Type:            protocol.FrameRegistration,
 			ProtocolVersion: protocol.CurrentProtocolVersion,
@@ -1358,6 +1529,8 @@ func main() {
 			IP:              cfg.IP,
 			Port:            cfg.Port,
 			Region:          cfg.Region,
+			AgentMode:       agentMode,
+			K8sInventory:    initialK8sInventory,
 		}
 		regBytes, marshalErr := json.Marshal(regMsg)
 		if marshalErr != nil || session.WriteText(regBytes) != nil {
@@ -1429,6 +1602,13 @@ func main() {
 				jsonData, _ := json.Marshal(meshPayload)
 				if err := session.WriteText(jsonData); err != nil {
 					log.Printf("[%s] Failed to send mesh telemetry: %v", agentID, err)
+					connected = false
+				}
+
+			case k8sInv := <-k8sInventoryChan:
+				jsonData, _ := json.Marshal(k8sInv)
+				if err := session.WriteText(jsonData); err != nil {
+					log.Printf("[%s] Failed to send K8s inventory frame: %v", agentID, err)
 					connected = false
 				}
 

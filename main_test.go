@@ -13,8 +13,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/HealTest/chaos-agent/host"
+	"github.com/HealTest/chaos-agent/k8s"
 	"github.com/HealTest/chaos-agent/network"
 	"github.com/HealTest/chaos-agent/pkg/protocol"
 	"github.com/HealTest/chaos-agent/safety"
@@ -712,5 +716,164 @@ func TestKillProcessAndL7Faults_ExecuteChaosWiring(t *testing.T) {
 	fuseMgr.RollbackAll(safety.ReasonFuseExpired)
 	if mgr.DNSListenPort() != 0 || fuseMgr.HasActiveFaults() {
 		t.Fatalf("expected DNS NXDOMAIN listener stopped on rollback, port=%d", mgr.DNSListenPort())
+	}
+}
+
+type testK8sPauser struct {
+	active map[string]bool
+}
+
+func (p *testK8sPauser) Pause(_ context.Context, t k8s.ContainerTarget) error {
+	p.active[t.Namespace+"/"+t.PodName+"/"+t.ContainerName] = true
+	return nil
+}
+
+func (p *testK8sPauser) Unpause(_ context.Context, t k8s.ContainerTarget) error {
+	delete(p.active, t.Namespace+"/"+t.PodName+"/"+t.ContainerName)
+	return nil
+}
+
+type testK8sNetem struct {
+	active map[string]k8s.PodNetemSpec
+}
+
+func (n *testK8sNetem) Apply(_ context.Context, t k8s.ContainerTarget, spec k8s.PodNetemSpec) error {
+	n.active[t.Namespace+"/"+t.PodName] = spec
+	return nil
+}
+
+func (n *testK8sNetem) Clear(_ context.Context, t k8s.ContainerTarget) error {
+	delete(n.active, t.Namespace+"/"+t.PodName)
+	return nil
+}
+
+func TestResolveAgentModeAndK8sExecuteChaosWiring(t *testing.T) {
+	// 1. Default mode is host; invalid AGENT_MODE fails fast.
+	t.Setenv("AGENT_MODE", "")
+	if mode, err := resolveAgentMode(false); err != nil || mode != protocol.AgentModeHost {
+		t.Fatalf("expected default host mode, got mode=%q err=%v", mode, err)
+	}
+	if mode, err := resolveAgentMode(true); err != nil || mode != protocol.AgentModeKubernetes {
+		t.Fatalf("expected --k8s flag to enable kubernetes mode, got mode=%q err=%v", mode, err)
+	}
+	t.Setenv("AGENT_MODE", "kubernetes")
+	if mode, err := resolveAgentMode(false); err != nil || mode != protocol.AgentModeKubernetes {
+		t.Fatalf("expected AGENT_MODE=kubernetes, got mode=%q err=%v", mode, err)
+	}
+	t.Setenv("AGENT_MODE", "invalid-mode")
+	if _, err := resolveAgentMode(false); err == nil {
+		t.Fatal("expected invalid AGENT_MODE to return error")
+	}
+
+	prevKR := getK8sRunner()
+	t.Cleanup(func() { setK8sRunner(prevKR) })
+
+	var acks []protocol.RollbackAck
+	fuseMgr := safety.NewSafetyFuseManager(safety.Config{
+		AgentID:     "k8s-wire-test",
+		DefaultFuse: 10 * time.Second,
+		SendAck: func(ack protocol.RollbackAck) error {
+			acks = append(acks, ack)
+			return nil
+		},
+	})
+
+	// 2. Host mode (k8sRunner == nil) rejects K8s commands without arming the fuse.
+	setK8sRunner(nil)
+	executeChaos(context.Background(), protocol.FaultCommand{
+		CommandID:    "k8s-host-denied",
+		Action:       protocol.ActionK8sPodKill,
+		K8sNamespace: "healtest-demo",
+		K8sPodName:   "api-1",
+	}, "k8s-wire-test", fuseMgr)
+	if len(acks) != 1 || acks[0].Success {
+		t.Fatalf("expected denied ack in host mode, got %+v", acks)
+	}
+
+	// 3. Kubernetes mode executes pod kill, pause, netem, and rolls back 100% via SafetyFuseManager.
+	fakeClient := fake.NewSimpleClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns-1"},
+			Spec:       corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "coredns"}}},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "healtest-demo", Name: "api-1"},
+			Spec:       corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "app"}}},
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://cid123"}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "healtest-demo", Name: "kill-me"},
+			Spec:       corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "app"}}},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+	)
+	pauser := &testK8sPauser{active: make(map[string]bool)}
+	netem := &testK8sNetem{active: make(map[string]k8s.PodNetemSpec)}
+	kr := k8s.NewRunnerWithExecutors(fakeClient, k8s.Config{
+		PodNamespace:      "healtest-system",
+		PodName:           "healtest-agent-1",
+		NodeName:          "node-1",
+		AllowedNamespaces: []string{"healtest-demo"},
+	}, pauser, netem)
+	setK8sRunner(kr)
+	fuseMgr.RegisterCleanup("k8s", kr.CleanupAll)
+
+	ctx := context.Background()
+
+	// kube-system kill is rejected.
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:    "kill-sys",
+		Action:       protocol.ActionK8sPodKill,
+		K8sNamespace: "kube-system",
+		K8sPodName:   "coredns-1",
+	}, "k8s-wire-test", fuseMgr)
+	if len(acks) != 2 || acks[1].Success {
+		t.Fatalf("expected kube-system kill rejection ack, got %+v", acks)
+	}
+
+	// Allowed pod kill succeeds.
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:    "kill-demo",
+		Action:       protocol.ActionK8sPodKill,
+		K8sNamespace: "healtest-demo",
+		K8sPodName:   "kill-me",
+	}, "k8s-wire-test", fuseMgr)
+	if len(acks) != 3 || !acks[2].Success {
+		t.Fatalf("expected allowed pod kill success ack, got %+v", acks)
+	}
+
+	// Container pause + pod netem arm SafetyFuseManager and roll back completely on fuse expiry / restore_traffic.
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:        "pause-1",
+		Action:           protocol.ActionK8sContainerPause,
+		K8sNamespace:     "healtest-demo",
+		K8sPodName:       "api-1",
+		K8sContainerName: "app",
+		DurationSec:      15,
+	}, "k8s-wire-test", fuseMgr)
+	executeChaos(ctx, protocol.FaultCommand{
+		CommandID:    "netem-1",
+		Action:       protocol.ActionK8sPodNetem,
+		K8sNamespace: "healtest-demo",
+		K8sPodName:   "api-1",
+		LatencyMs:    80,
+		LossPct:      5,
+		DurationSec:  15,
+	}, "k8s-wire-test", fuseMgr)
+
+	if !fuseMgr.HasActiveFaults() || len(pauser.active) != 1 || len(netem.active) != 1 {
+		t.Fatalf("expected active pause & netem faults with armed fuse, active=%v paused=%v netem=%v",
+			fuseMgr.ActiveActions(), pauser.active, netem.active)
+	}
+
+	// Simulate safety-fuse expiry rollback.
+	fuseMgr.RollbackAll(safety.ReasonFuseExpired)
+	if fuseMgr.HasActiveFaults() || len(pauser.active) != 0 || len(netem.active) != 0 {
+		t.Fatalf("expected 100%% K8s rollback on fuse expiry, active=%v paused=%v netem=%v",
+			fuseMgr.ActiveActions(), pauser.active, netem.active)
 	}
 }
